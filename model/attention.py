@@ -81,6 +81,28 @@ class MultiHeadAttention(nn.Module):
             q = apply_rotary_emb(q, cos, sin)
             k = apply_rotary_emb(k, cos, sin)
 
+        context = self._core_attention(q, k, v, attn_mask)
+
+        with nvtx_range("out-proj"):
+            out = self.out_proj(self._merge_heads(context))
+        # out_proj (row-parallel) all-reduces -> replicated output, so this
+        # dropout stays on the default RNG to stay identical across the TP group.
+        out = self.resid_dropout(out)
+        return out
+
+    def _core_attention(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        attn_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """``softmax(q kᵀ / √d_head + mask) v`` over this rank's heads.
+
+        ``q``, ``k``, ``v`` and the result are ``(batch, heads/tp, seq, d_head)``.
+        Everything before (projections, RoPE) and after (merge, out-proj) is
+        position-wise; this is the only step that mixes tokens.
+        """
         with nvtx_range("qk-scores"):
             scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.d_head)
             if attn_mask is not None:
@@ -98,10 +120,4 @@ class MultiHeadAttention(nn.Module):
                     attn = self.attn_dropout(attn)
 
         with nvtx_range("attn-v"):
-            context = torch.matmul(attn, v)
-        with nvtx_range("out-proj"):
-            out = self.out_proj(self._merge_heads(context))
-        # out_proj (row-parallel) all-reduces -> replicated output, so this
-        # dropout stays on the default RNG to stay identical across the TP group.
-        out = self.resid_dropout(out)
-        return out
+            return torch.matmul(attn, v)

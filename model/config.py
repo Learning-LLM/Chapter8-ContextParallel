@@ -18,6 +18,10 @@ from . import parallel_state as mpu
 SEGMENT_SUM_BACKENDS = ("torch", "triton_split", "triton_atomic")
 MOE_TOKEN_DISPATCHER_TYPES = ("allgather", "alltoall")
 MOE_TOKEN_DROP_POLICIES = ("probs", "position")
+# How attention reaches the keys and values held by the other CP ranks
+# (Megatron's cp_comm_type). "all_gather": gather every rank's K/V first.
+# "p2p": pass K/V blocks around the CP ring, overlapping each hop with compute.
+CP_COMM_TYPES = ("all_gather", "p2p")
 
 
 def padded_vocab_size(vocab_size: int, tensor_model_parallel_size: int) -> int:
@@ -42,9 +46,15 @@ class TransformerConfig:
     tensor_model_parallel_size: int = 1
     pipeline_model_parallel_size: int = 1
     sequence_parallel: bool = False
-    # Experts are split across this many data-parallel ranks (EP is carved out
-    # of DP). Expert tensor parallelism always equals tensor_model_parallel_size.
+    # Experts are split across this many data- or context-parallel ranks (EP is
+    # carved out of DP x CP). Expert tensor parallelism always equals
+    # tensor_model_parallel_size.
     expert_model_parallel_size: int = 1
+    # Every sequence is split across this many ranks, in the load-balanced
+    # "zigzag" order: of 2 * cp equal chunks, CP rank r keeps chunks r and
+    # 2 * cp - 1 - r. Only attention sees the other ranks' tokens.
+    context_parallel_size: int = 1
+    cp_comm_type: str = "p2p"
 
     # --- Mixture of experts ------------------------------------------------- #
     # When ``num_moe_experts`` is None the model is dense (the original MLP).
@@ -122,6 +132,7 @@ class TransformerConfig:
             raise ValueError(
                 f"d_ff ({self.d_ff}) must be divisible by tensor_model_parallel_size ({tp})"
             )
+        self._validate_context_parallel()
         padded = padded_vocab_size(self.vocab_size, tp)
         if padded != self.vocab_size:
             self.vocab_size = padded
@@ -157,6 +168,38 @@ class TransformerConfig:
             self._validate_token_dropping()
         elif self.expert_model_parallel_size != 1:
             raise ValueError("expert_model_parallel_size > 1 needs num_moe_experts")
+
+    def _validate_context_parallel(self) -> None:
+        cp = self.context_parallel_size
+        if cp < 1:
+            raise ValueError("context_parallel_size must be >= 1")
+        if self.cp_comm_type not in CP_COMM_TYPES:
+            raise ValueError(
+                f"cp_comm_type ({self.cp_comm_type!r}) must be one of {CP_COMM_TYPES}"
+            )
+        if cp == 1:
+            return
+        if self.max_seq_len % (2 * cp) != 0:
+            raise ValueError(
+                f"max_seq_len ({self.max_seq_len}) must be divisible by 2 * "
+                f"context_parallel_size ({2 * cp}): the zigzag split cuts every "
+                "sequence into 2 * cp equal chunks"
+            )
+        tp = self.tensor_model_parallel_size
+        if self.sequence_parallel and (self.max_seq_len // cp) % tp != 0:
+            raise ValueError(
+                f"max_seq_len / context_parallel_size ({self.max_seq_len // cp}) must be "
+                f"divisible by tensor_model_parallel_size ({tp}) under sequence "
+                "parallelism, which splits each CP rank's tokens across TP"
+            )
+        # The ring computes attention a block at a time, so dropout on the
+        # attention probabilities would have to be replayed block by block in
+        # backward. Not supported, and neither is the hidden dropout, to keep
+        # one --dropout knob.
+        if self.dropout != 0:
+            raise ValueError(
+                f"context_parallel_size > 1 needs dropout = 0 (got {self.dropout})"
+            )
 
     def _validate_token_dropping(self) -> None:
         if self.moe_pad_expert_input_to_capacity and self.moe_expert_capacity_factor is None:
