@@ -17,7 +17,13 @@ class TransformerBlock(nn.Module):
     def __init__(self, config: TransformerConfig, *, is_moe: bool = False) -> None:
         super().__init__()
         self.norm1 = SequenceParallelLayerNorm(config.d_model)
-        self.attn = MultiHeadAttention(config.d_model, config.num_heads, dropout=config.dropout)
+        self.attn = MultiHeadAttention(
+            config.d_model,
+            config.num_heads,
+            dropout=config.dropout,
+            context_parallel_size=config.context_parallel_size,
+            cp_comm_type=config.cp_comm_type,
+        )
         self.norm2 = SequenceParallelLayerNorm(config.d_model)
         # The MoE layer is a drop-in replacement for the dense MLP: same input
         # and output shape, so only the feed-forward sublayer changes.

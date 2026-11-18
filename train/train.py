@@ -26,6 +26,7 @@ os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "1")
 import torch
 
 from model.config import (
+    CP_COMM_TYPES,
     MOE_TOKEN_DISPATCHER_TYPES,
     MOE_TOKEN_DROP_POLICIES,
     SEGMENT_SUM_BACKENDS,
@@ -89,6 +90,23 @@ def parse_args() -> argparse.Namespace:
         "--sequence-parallel",
         action="store_true",
         help="Shard activations along sequence inside each TP group (requires TP > 1).",
+    )
+    parser.add_argument(
+        "--context-parallel-size",
+        type=int,
+        default=1,
+        help="Split each sequence across this many ranks (zigzag, so causal "
+        "attention work is balanced). --seq-len must be divisible by 2 x this, "
+        "and --dropout must be 0.",
+    )
+    parser.add_argument(
+        "--cp-comm-type",
+        choices=CP_COMM_TYPES,
+        default="p2p",
+        help="How attention reaches the other CP ranks' keys and values. "
+        "'all_gather': gather them all, then attend (reference). 'p2p': pass "
+        "them around a ring, overlapping each transfer with a block of "
+        "attention (phase 3, not implemented yet).",
     )
 
     # --- Mixture of experts ------------------------------------------------- #
@@ -363,6 +381,34 @@ def _check_cuda_graph_args(args: argparse.Namespace) -> None:
         raise SystemExit("--cuda-graph: " + "; ".join(problems))
 
 
+def _check_context_parallel_args(args: argparse.Namespace) -> None:
+    """Refuse CP configurations up front, before the dataset is tokenized.
+
+    TransformerConfig checks the same shape rules; repeating them here only
+    moves the failure ahead of setup() and the data load.
+    """
+    cp = args.context_parallel_size
+    problems = []
+    if args.seq_len % (2 * cp) != 0:
+        problems.append(f"--seq-len ({args.seq_len}) must be divisible by 2 x CP ({2 * cp})")
+    elif args.sequence_parallel and (args.seq_len // cp) % args.tensor_model_parallel_size != 0:
+        problems.append(
+            f"each CP rank's {args.seq_len // cp} tokens must split across "
+            f"--tensor-model-parallel-size ({args.tensor_model_parallel_size}) "
+            "under --sequence-parallel"
+        )
+    if args.dropout != 0:
+        problems.append(f"needs --dropout 0 (got {args.dropout})")
+    if args.cp_comm_type == "p2p":
+        problems.append("--cp-comm-type p2p is not implemented yet (use all_gather)")
+    if args.num_moe_experts is not None:
+        problems.append("MoE is not supported with CP yet")
+    if args.cuda_graph:
+        problems.append("--cuda-graph is not supported with CP yet")
+    if problems:
+        raise SystemExit("--context-parallel-size: " + "; ".join(problems))
+
+
 def main() -> None:
     args = parse_args()
 
@@ -408,6 +454,9 @@ def main() -> None:
             f"--pipeline-model-parallel-size ({args.pipeline_model_parallel_size})"
         )
 
+    if args.context_parallel_size > 1:
+        _check_context_parallel_args(args)
+
     if args.expert_model_parallel_size > 1:
         # GradScaler decides on this rank alone whether a step overflowed. Under
         # EP ranks hold different experts, so they could disagree and skip
@@ -425,6 +474,7 @@ def main() -> None:
         tensor_model_parallel_size=args.tensor_model_parallel_size,
         pipeline_model_parallel_size=args.pipeline_model_parallel_size,
         expert_model_parallel_size=args.expert_model_parallel_size,
+        context_parallel_size=args.context_parallel_size,
         sequence_parallel=args.sequence_parallel,
     )
     try:
@@ -435,6 +485,7 @@ def main() -> None:
                     f"tp={args.tensor_model_parallel_size} "
                     f"pp={args.pipeline_model_parallel_size} "
                     f"ep={args.expert_model_parallel_size} "
+                    f"cp={args.context_parallel_size} "
                     f"sp={args.sequence_parallel} "
                     f"micro_batches={args.num_microbatches} "
                     f"(rank 0 reporting; local_rank={get_local_rank()}, device={device})",
@@ -474,6 +525,8 @@ def main() -> None:
             pipeline_model_parallel_size=args.pipeline_model_parallel_size,
             sequence_parallel=args.sequence_parallel,
             expert_model_parallel_size=args.expert_model_parallel_size,
+            context_parallel_size=args.context_parallel_size,
+            cp_comm_type=args.cp_comm_type,
             num_moe_experts=args.num_moe_experts,
             moe_token_dispatcher_type=args.moe_token_dispatcher_type,
             moe_expert_fc2_bias=args.moe_expert_fc2_bias,

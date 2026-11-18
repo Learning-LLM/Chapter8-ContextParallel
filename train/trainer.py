@@ -11,6 +11,9 @@ step.
 * **PP** — the model is split by depth across stages; the 1F1B schedule in
   ``model/pipeline_parallel.py`` streams micro-batches through the stages.
 * **DP** — different DP ranks see different batch shards via ``DistributedSampler``.
+* **CP** — the CP ranks of a DP replica load the *same* batch and each keeps
+  its zigzag ``S / cp`` piece of the sequence. For the gradient they are
+  replicas like the DP ranks, so gradients are averaged over DP × CP.
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, DistributedSampler
 
 from model import parallel_state as mpu
+from model.context_parallel import get_batch_on_this_cp_rank
 from model.moe import MoEAuxLossAutoScaler, collect_aux_losses_for_logging
 from model.nvtx import nvtx_range
 from model.pipeline_parallel import forward_backward_pipelining_without_interleaving
@@ -222,6 +226,8 @@ def _num_checkpoint_shards() -> int:
 def _parallel_layout() -> str:
     """``2 DP × 2 TP`` style, with ``× 2 PP`` and ``(EP 2)`` where they apply."""
     layout = f"{get_data_parallel_world_size()} DP × {mpu.get_tensor_model_parallel_world_size()} TP"
+    if mpu.get_context_parallel_world_size() > 1:
+        layout += f" × {mpu.get_context_parallel_world_size()} CP"
     if mpu.get_pipeline_model_parallel_world_size() > 1:
         layout += f" × {mpu.get_pipeline_model_parallel_world_size()} PP"
     layout += f" = {get_world_size()} ranks"
@@ -265,14 +271,17 @@ def _infinite_microbatches(loader, sampler):
     All pipeline stages in a DP replica share the same sampler seed/shard, so
     micro-batch ``m`` is identical across stages — the first stage embeds its
     tokens, the last stage scores its labels, and they line up.
+
+    Under CP each rank keeps its zigzag piece of the micro-batch here, before
+    the schedule sees it, so every stage of a CP rank holds the same tokens.
     """
     epoch = 0
     while True:
         if sampler is not None:
             sampler.set_epoch(epoch)
         epoch += 1
-        for batch in loader:
-            yield batch
+        for input_ids, labels in loader:
+            yield get_batch_on_this_cp_rank(input_ids), get_batch_on_this_cp_rank(labels)
 
 
 def train(
@@ -390,6 +399,9 @@ def _train_single_stage(
                 with nvtx_range("data-to-device"):
                     input_ids = input_ids.to(device, non_blocking=True)
                     labels = labels.to(device, non_blocking=True)
+                    # Under CP: this rank's zigzag S/cp tokens, (B, S) -> (B, S/cp).
+                    input_ids = get_batch_on_this_cp_rank(input_ids)
+                    labels = get_batch_on_this_cp_rank(labels)
 
                 lr = _lr_at(step, args)
                 _set_lr(optimizer, lr)
@@ -481,8 +493,12 @@ def _train_single_stage(
             running_tokens += labels.numel()
 
             if (step + 1) % args.log_every == 0:
+                # running_tokens counts this rank's tokens, its CP piece of each
+                # batch, so the global count is over every replica, DP x CP.
                 global_loss = all_reduce_mean(running_loss.clone())
-                global_tokens = running_tokens * dp_world_size
+                global_tokens = running_tokens * get_data_parallel_world_size(
+                    with_context_parallel=True
+                )
                 avg_loss = (global_loss / max(1, running_tokens)).item()
                 elapsed = time.time() - t0
                 tok_per_sec = global_tokens / max(elapsed, 1e-6)
@@ -553,9 +569,12 @@ def _train_pipeline(
     # no loss scaler, which keeps cross-micro-batch accumulation simple.
     pp_dtype = amp_dtype if amp_enabled else torch.float32
 
-    # Inter-stage hidden state shape. With sequence parallelism the sequence is
-    # already sharded across the TP group, so stages exchange (B, S/tp, D).
-    seq_local = args.seq_len // tp_size if mpu.sequence_parallel_is_enabled() else args.seq_len
+    # Inter-stage hidden state shape. CP ranks hold S/cp tokens; with sequence
+    # parallelism those are further sharded across the TP group, so stages
+    # exchange (B, S/cp/tp, D).
+    seq_local = args.seq_len // mpu.get_context_parallel_world_size()
+    if mpu.sequence_parallel_is_enabled():
+        seq_local //= tp_size
     tensor_shape = (args.batch_size, seq_local, model.config.d_model)
 
     num_microbatches = args.num_microbatches
@@ -579,7 +598,13 @@ def _train_pipeline(
     # owns DP/TP index 0. This avoids a cross-stage collective for logging — the
     # pipeline group is busy carrying p2p activations, and folding a loss
     # all-reduce onto the same communicator is fragile.
-    is_logger = mpu.is_pipeline_last_stage() and dp_rank == 0 and tp_rank == 0
+    is_logger = (
+        mpu.is_pipeline_last_stage()
+        and dp_rank == 0
+        and tp_rank == 0
+        and mpu.get_context_parallel_rank() == 0
+    )
+    # Whole sequences per DP replica: the CP ranks of a replica split one batch.
     tokens_per_step = args.batch_size * num_microbatches * args.seq_len * dp_world_size
 
     t0 = time.time()
@@ -640,8 +665,8 @@ def _train_pipeline(
         # Drain the per-step MoE aux-loss values so the tracker does not grow.
         collect_aux_losses_for_logging()
 
-        # Average the per-micro-batch loss, then average across DP replicas (a
-        # collective over the *data-parallel* communicator, separate from the
+        # Average the per-micro-batch loss, then average across the DP x CP
+        # replicas (a collective over that communicator, separate from the
         # pipeline p2p). Only last-stage ranks reach this.
         if mpu.is_pipeline_last_stage():
             step_loss = torch.stack(losses).mean().reshape(1)

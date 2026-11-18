@@ -88,10 +88,22 @@ def get_data_parallel_rank() -> int:
     return get_rank()
 
 
-def get_data_parallel_world_size() -> int:
+def get_data_parallel_world_size(with_context_parallel: bool = False) -> int:
+    """DP (the data loader's shard count), or with CP the number of weight replicas."""
     if mpu.model_parallel_is_initialized():
-        return mpu.get_data_parallel_world_size()
+        return mpu.get_data_parallel_world_size(with_context_parallel=with_context_parallel)
     return get_world_size()
+
+
+def get_context_parallel_world_size() -> int:
+    if mpu.model_parallel_is_initialized():
+        return mpu.get_context_parallel_world_size()
+    return 1
+
+
+def _num_replicas() -> int:
+    """How many ranks hold a copy of each dense weight: the gradient-average divisor."""
+    return get_data_parallel_world_size(with_context_parallel=True)
 
 
 def get_expert_data_parallel_rank() -> int:
@@ -114,9 +126,15 @@ def is_pipeline_last_stage() -> bool:
 
 
 def all_reduce_mean(tensor: torch.Tensor, group: dist.ProcessGroup | None = None) -> torch.Tensor:
+    """Average over ``group``, by default every replica (DP x CP).
+
+    A CP rank's loss is the mean over its own tokens, and every CP rank holds
+    the same number of them, so the mean over DP x CP is the mean over every
+    token of the global batch.
+    """
     if dist.is_available() and dist.is_initialized():
         if group is None and mpu.model_parallel_is_initialized():
-            group = mpu.get_data_parallel_group()
+            group = mpu.get_data_parallel_group(with_context_parallel=True)
         dist.all_reduce(tensor, op=dist.ReduceOp.SUM, group=group)
         size = dist.get_world_size(group) if group is not None else dist.get_world_size()
         tensor /= size
@@ -143,11 +161,12 @@ def verify_parameter_consistency(model: torch.nn.Module, *, when: str = "initial
     Three invariants are checked, each by broadcasting the group source's copy
     into a scratch tensor and comparing bit-for-bit against the local param:
 
-      1. **DP** — every dense param is identical across the data-parallel group
-         (the standard DDP invariant; this includes sharded weights, which must
-         agree across replicas at the same TP rank).
+      1. **DP x CP** — every dense param is identical across the replicas:
+         the data-parallel ranks and, under context parallelism, the CP ranks
+         too (the standard DDP invariant; this includes sharded weights, which
+         must agree across replicas at the same TP rank).
       2. **EDP** — with EP > 1, every expert param is identical across the
-         expert-data-parallel group instead. Across DP they are different
+         expert-data-parallel group instead. Across DP x CP they are different
          experts.
       3. **TP** — the *replicated* params (token embedding, LayerNorms, router,
          row-parallel biases, the experts' fc2 bias) are identical across the
@@ -165,9 +184,10 @@ def verify_parameter_consistency(model: torch.nn.Module, *, when: str = "initial
     expert = [(n, p) for n, p in params if _reduced_over_expert_data_parallel(p)]
     dense = [(n, p) for n, p in params if not _reduced_over_expert_data_parallel(p)]
     replicas = [(n, p) for n, p in params if not getattr(p, "tensor_model_parallel", False)]
-    dp_size = get_data_parallel_world_size()
-    edp_size = mpu.get_expert_data_parallel_world_size() if expert else 1
+    num_replicas = _num_replicas()
+    enum_replicas = mpu.get_expert_data_parallel_world_size() if expert else 1
     tp_size = mpu.get_tensor_model_parallel_world_size()
+    replica_axis = "DP x CP" if get_context_parallel_world_size() > 1 else "DP"
 
     mismatches: list[str] = []
 
@@ -180,9 +200,9 @@ def verify_parameter_consistency(model: torch.nn.Module, *, when: str = "initial
                 max_diff = (param.data.float() - ref.float()).abs().max().item()
                 mismatches.append(f"'{name}' across {axis} (src {src}, max|delta|={max_diff:.3e})")
 
-    if dp_size > 1:
-        check(dense, _data_parallel_group(), "DP")
-    if edp_size > 1:
+    if num_replicas > 1:
+        check(dense, _data_parallel_group(), replica_axis)
+    if enum_replicas > 1:
         check(expert, _expert_data_parallel_group(), "EDP")
     if tp_size > 1:
         check(replicas, mpu.get_tensor_model_parallel_group(), "TP")
@@ -203,8 +223,8 @@ def verify_parameter_consistency(model: torch.nn.Module, *, when: str = "initial
         checked = [
             f"{count} {kind} across {axis} ({size})"
             for count, kind, axis, size in (
-                (len(dense), "dense", "DP", dp_size),
-                (len(expert), "expert", "EDP", edp_size),
+                (len(dense), "dense", replica_axis, num_replicas),
+                (len(expert), "expert", "EDP", enum_replicas),
                 (len(replicas), "replicated", "TP", tp_size),
             )
             if size > 1
@@ -214,14 +234,18 @@ def verify_parameter_consistency(model: torch.nn.Module, *, when: str = "initial
 
 
 def _data_parallel_group() -> dist.ProcessGroup:
-    """The group gradients are averaged over, with or without model parallelism."""
+    """The group dense gradients are averaged over: every replica, DP x CP.
+
+    CP ranks hold the same weights and different tokens, so for the
+    gradient they are data-parallel ranks like any other.
+    """
     if mpu.model_parallel_is_initialized():
-        return mpu.get_data_parallel_group()
+        return mpu.get_data_parallel_group(with_context_parallel=True)
     return dist.group.WORLD
 
 
 def _expert_data_parallel_group() -> dist.ProcessGroup:
-    """The group expert gradients are summed over: EDP, which is DP at EP = 1."""
+    """The group expert gradients are summed over: EDP, which is DP x CP at EP = 1."""
     if mpu.model_parallel_is_initialized():
         return mpu.get_expert_data_parallel_group()
     return dist.group.WORLD
@@ -235,7 +259,7 @@ def is_expert_param(param: torch.nn.Parameter) -> bool:
 def _reduced_over_expert_data_parallel(param: torch.nn.Parameter) -> bool:
     """An expert parameter at EP > 1.
 
-    At EP = 1 the EDP group *is* the DP group, so experts are reduced together
+    At EP = 1 the EDP group *is* the DP x CP group, so experts are reduced together
     with the dense gradients, in the same buckets as chapter 6. Megatron does
     the same: it tags experts ``allreduce = False`` only when EP > 1.
     """
@@ -243,13 +267,14 @@ def _reduced_over_expert_data_parallel(param: torch.nn.Parameter) -> bool:
 
 
 def _grad_sync_group(param: torch.nn.Parameter) -> dist.ProcessGroup:
-    """Where ``param``'s gradient is summed before being divided by the DP size.
+    """Where ``param``'s gradient is summed before being divided by the replica count.
 
-    A dense gradient covers this rank's micro-batch only, so it is summed over
-    all DP ranks. An expert gradient already covers every micro-batch in its EP
-    group, because the all-to-all brought those tokens here; it is summed over
-    the EDP ranks holding the same expert. Both are then divided by DP, not
-    EDP: either way the sum covers all DP micro-batches exactly once.
+    A dense gradient covers this rank's tokens only — its micro-batch, or its
+    CP piece of it — so it is summed over all DP x CP ranks. An expert
+    gradient already covers every token in its EP group, because the
+    all-to-all brought those tokens here; it is summed over the EDP ranks
+    holding the same expert. Both are then divided by DP x CP, not EDP: either
+    way the sum covers every token exactly once.
     """
     if _reduced_over_expert_data_parallel(param):
         return _expert_data_parallel_group()
@@ -267,13 +292,13 @@ def _sync_gradients_serial(model: torch.nn.Module, **_options) -> None:
     for its whole duration. Faster impls attack those two separately; this one
     stays as the thing they are checked against.
     """
-    dp_size = get_data_parallel_world_size()
+    num_replicas = _num_replicas()
 
     for param in model.parameters():
         if param.grad is None:
             continue
         dist.all_reduce(param.grad, op=dist.ReduceOp.SUM, group=_grad_sync_group(param))
-        param.grad.div_(dp_size)
+        param.grad.div_(num_replicas)
 
     if mpu.sequence_parallel_is_enabled():
         tp_group = mpu.get_tensor_model_parallel_group()
@@ -366,7 +391,7 @@ def _sync_gradients_coalesced(model: torch.nn.Module, **_options) -> None:
         _sync_gradients_serial(model)
         return
 
-    dp_size = get_data_parallel_world_size()
+    num_replicas = _num_replicas()
 
     # Materialize the lists: the manager replays them after the block exits, so
     # they must not be generators, and an *empty* list would leave the manager
@@ -380,7 +405,7 @@ def _sync_gradients_coalesced(model: torch.nn.Module, **_options) -> None:
         with coalescing_manager(group=group, async_ops=False):
             for grad in grads:
                 dist.all_reduce(grad, op=dist.ReduceOp.SUM, group=group)
-        torch._foreach_div_(grads, dp_size)
+        torch._foreach_div_(grads, num_replicas)
 
     _sync_sequence_parallel_grads(model)
 
@@ -436,7 +461,7 @@ class _GradBucket:
 
     @property
     def group(self) -> dist.ProcessGroup:
-        """The group this bucket is summed over, before dividing by the DP size."""
+        """The group this bucket is summed over, before dividing by the replica count."""
         return _expert_data_parallel_group() if self.is_expert else _data_parallel_group()
 
     def grads(self) -> list[torch.Tensor]:
@@ -604,7 +629,7 @@ class GradientBuckets:
                 for flat in flats:
                     dist.all_reduce(flat, op=dist.ReduceOp.SUM, group=tp_group)
 
-    def _all_reduce_flats(self, dp_size: int) -> None:
+    def _all_reduce_flats(self, num_replicas: int) -> None:
         """One all-reduce per buffer, batched per group (dense, expert), then average."""
         coalescing_manager = _coalescing_manager_or_none()
         for is_expert in (False, True):
@@ -619,9 +644,9 @@ class GradientBuckets:
                 with coalescing_manager(group=group, async_ops=False):
                     for bucket in buckets:
                         dist.all_reduce(bucket.flat, op=dist.ReduceOp.SUM, group=group)
-        torch._foreach_div_([bucket.flat for bucket in self.buckets], dp_size)
+        torch._foreach_div_([bucket.flat for bucket in self.buckets], num_replicas)
 
-    def all_reduce_copying(self, dp_size: int) -> None:
+    def all_reduce_copying(self, num_replicas: int) -> None:
         """Pack, reduce, average, unpack — for impls that do not own ``param.grad``."""
         # Validate every bucket before touching the wire: a RuntimeError raised
         # between two collectives would leave the other ranks waiting.
@@ -630,15 +655,15 @@ class GradientBuckets:
         for bucket, bucket_grads in zip(self.buckets, grads):
             torch._foreach_copy_(bucket.views, bucket_grads)
 
-        self._all_reduce_flats(dp_size)
+        self._all_reduce_flats(num_replicas)
 
         for bucket, bucket_grads in zip(self.buckets, grads):
             torch._foreach_copy_(bucket_grads, bucket.views)
 
-    def all_reduce_in_place(self, dp_size: int) -> None:
+    def all_reduce_in_place(self, num_replicas: int) -> None:
         """Reduce the buffers autograd already accumulated into."""
         self.assert_owns_grads()
-        self._all_reduce_flats(dp_size)
+        self._all_reduce_flats(num_replicas)
 
     # ---------------------------------------------------------------- #
     # Overlap: fire each bucket from an autograd hook during backward
@@ -708,7 +733,7 @@ class GradientBuckets:
                 "without zero_gradients() having armed the hooks first."
             )
 
-    def finish_overlapped(self, dp_size: int) -> None:
+    def finish_overlapped(self, num_replicas: int) -> None:
         """Wait for the in-flight reduces, then average."""
         self.assert_owns_grads()
         self.assert_all_launched()
@@ -718,7 +743,7 @@ class GradientBuckets:
             bucket.work = None
         # Deferred to here rather than done in the hook: dividing bucket.flat
         # while its all-reduce is in flight would race with NCCL.
-        torch._foreach_div_([bucket.flat for bucket in self.buckets], dp_size)
+        torch._foreach_div_([bucket.flat for bucket in self.buckets], num_replicas)
         self.overlap_enabled = False
 
     # ---------------------------------------------------------------- #
@@ -819,7 +844,7 @@ def _sync_gradients_bucketed(
     the extra gradient-sized allocation this impl holds.
     """
     buckets = _get_grad_buckets(model, bucket_size_mb)
-    buckets.all_reduce_copying(get_data_parallel_world_size())
+    buckets.all_reduce_copying(_num_replicas())
     _sync_sequence_parallel_grads(model)
 
 
@@ -851,7 +876,7 @@ def _sync_gradients_bucketed_views(
     once backward had finished.
     """
     buckets = _get_grad_buckets(model, bucket_size_mb)
-    buckets.all_reduce_in_place(get_data_parallel_world_size())
+    buckets.all_reduce_in_place(_num_replicas())
     _sync_sequence_parallel_grads(model)
 
 
@@ -882,7 +907,7 @@ def _sync_gradients_overlapped(
     backward, since there is nowhere else to reset the per-step counters.
     """
     buckets = _get_grad_buckets(model, bucket_size_mb)
-    buckets.finish_overlapped(get_data_parallel_world_size())
+    buckets.finish_overlapped(_num_replicas())
     # Still after the DP reduce, and still serialised against it: the TP sum
     # reads the same memory the all-reduce just wrote, so it has to wait for
     # finish_overlapped() above. Stage 6 folds it into the buckets.
@@ -912,7 +937,7 @@ def _sync_gradients_fused(
     them.
     """
     buckets = _get_grad_buckets(model, bucket_size_mb)
-    buckets.finish_overlapped(get_data_parallel_world_size())
+    buckets.finish_overlapped(_num_replicas())
     if mpu.sequence_parallel_is_enabled():
         buckets.sum_sequence_parallel(mpu.get_tensor_model_parallel_group())
 
@@ -1112,7 +1137,7 @@ def _global_grad_norm(
 ) -> torch.Tensor:
     """Megatron's two-group norm: the same value on every rank.
 
-    After the sync, dense gradients are identical across DP, and a TP × PP
+    After the sync, dense gradients are identical across DP × CP, and a TP × PP
     group holds exactly one copy of each, so the dense squared norm is summed
     over TP × PP. Expert gradients are identical across EDP, and a TP × EP × PP
     group holds one copy of every expert, so theirs is summed over that.
@@ -1132,10 +1157,10 @@ def sync_gradients(
     *,
     bucket_size_mb: int = DEFAULT_GRAD_BUCKET_SIZE_MB,
 ) -> None:
-    """Average grads across DP; sum replicated-weight grads across TP when using SP.
+    """Average grads across DP × CP; sum replicated-weight grads across TP when using SP.
 
-    Expert gradients are summed over EDP instead of DP, and still divided by
-    the DP size (see :func:`_grad_sync_group`).
+    Expert gradients are summed over EDP instead, and still divided by
+    DP × CP (see :func:`_grad_sync_group`).
 
     ``impl`` (one of :data:`GRAD_SYNC_IMPLS`) picks *how* the collectives are
     issued. The arithmetic is the same for every choice — only the number, size

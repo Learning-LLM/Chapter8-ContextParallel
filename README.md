@@ -38,6 +38,7 @@ PyTorch instead, and keeps everything else as close to Megatron as possible.
   - [What is not wired up yet](#what-is-not-wired-up-yet)
   - [Checking it yourself](#checking-it-yourself)
 - [Phase 2 — The batch, RoPE, loss and gradient sync, with all-gather attention](#phase-2--the-batch-rope-loss-and-gradient-sync-with-all-gather-attention)
+  - [Checking it](#checking-it)
 - [Phase 3 — Ring attention (`p2p`)](#phase-3--ring-attention-p2p)
 - [Phase 4 — MoE under context parallelism](#phase-4--moe-under-context-parallelism)
 - [Phase 5 — Composition: SP, PP, every grad-sync impl, checkpoints](#phase-5--composition-sp-pp-every-grad-sync-impl-checkpoints)
@@ -61,7 +62,7 @@ expects. The work is split into phases that each end in something testable.
 | --- | --- | --- |
 | [0](#phase-0--the-core-attention-seam) | The core attention (scores, softmax, `@ v`) as its own method, the hook every CP variant plugs into | ✅ done |
 | [1](#phase-1--process-groups-and-configuration) | CP, DP × CP and TP × CP process groups; EP carved out of DP × CP; config fields and validation | ✅ done |
-| [2](#phase-2--the-batch-rope-loss-and-gradient-sync-with-all-gather-attention) | Zigzag batch split, RoPE positions, loss, gradient sync and logging over DP × CP, with `all_gather` attention as the reference | planned |
+| [2](#phase-2--the-batch-rope-loss-and-gradient-sync-with-all-gather-attention) | Zigzag batch split, RoPE positions, loss, gradient sync and logging over DP × CP, with `all_gather` attention as the reference | ✅ done |
 | [3](#phase-3--ring-attention-p2p) | `p2p` ring attention: custom forward/backward, load-balanced blocks, communication overlapped with compute | planned |
 | [4](#phase-4--moe-under-context-parallelism) | MoE under CP: router statistics over TP × CP, aux-loss scale, EP across CP ranks | planned |
 | [5](#phase-5--composition-sp-pp-every-grad-sync-impl-checkpoints) | CP with SP, PP, every grad-sync impl, clipping, verification and checkpoints | planned |
@@ -383,7 +384,9 @@ With `context_parallel_size > 1`, `__post_init__` refuses:
 * `max_seq_len % (2·cp) != 0` — the zigzag split needs `2·cp` equal chunks;
 * under sequence parallelism, `(max_seq_len / cp) % tp != 0` — SP then splits
   each CP rank's tokens across TP;
-* `dropout != 0` — see [the decisions](#decisions-for-this-chapter).
+* `dropout != 0` — see [the decisions](#decisions-for-this-chapter);
+* MoE, until [phase 4](#phase-4--moe-under-context-parallelism) (added in
+  phase 2).
 
 `initialize_model_parallel` refuses a world size not divisible by
 `TP · CP · PP`, and a DP × CP size not divisible by EP.
@@ -392,43 +395,64 @@ With `context_parallel_size > 1`, `__post_init__` refuses:
 
 ### What is not wired up yet
 
-There is **no `--context-parallel-size` flag yet**, deliberately. The
-gradient sync, the consistency check and the loss logging still use the
-DP-only group, and the model still builds a full causal mask over whatever
-tokens it is given. A CP > 1 run today would train, but on wrong gradients and
-with a wrong attention pattern. The flag arrives in phase 2 together with
-those fixes.
+At the end of phase 1 there was deliberately **no `--context-parallel-size`
+flag**: the gradient sync, the consistency check and the loss logging still
+used the DP-only group, and the model still built a full causal mask over
+whatever tokens it was given. A CP > 1 run would have trained, but on wrong
+gradients and with a wrong attention pattern. Phase 2 adds the flag together
+with those fixes.
 
 ---
 
 ## Phase 2 — The batch, RoPE, loss and gradient sync, with all-gather attention
 
-*Planned.* The goal is a CP run that is correct end to end, with the simplest
-attention that can be: after this phase, CP = 2 and CP = 4 must reproduce
-CP = 1's logits, loss and every gradient.
+A CP run that is correct end to end, with the simplest attention that can
+be: CP = 2 and CP = 4 reproduce CP = 1's logits, loss and every gradient.
 
-**The batch.** A `get_batch_on_this_cp_rank` keeps chunks `r` and
-`2cp − 1 − r` of `input_ids` and `labels`. Labels are shifted *before* the
-split, so slicing both with the same index keeps every (input, label) pair
-together. It runs in the trainer after the batch reaches the GPU — before the
-CUDA graph's static copy — and in the pipeline's `forward_step` on both the
-first stage (which embeds) and the last (which scores). The
-`DistributedSampler` keeps sharding over DP only.
+```bash
+torchrun --standalone --nproc-per-node 4 -m train.train \
+    --context-parallel-size 2 --cp-comm-type all_gather --dropout 0 \
+    --tensor-model-parallel-size 2 --sequence-parallel --seq-len 256
+```
 
-**RoPE and the mask.** Under CP the model's global sequence length is
-`local · cp`. The rotary module builds the full table once and selects this
-rank's rows through an index buffer built at construction — no host-to-device
-copy per step. No `(S, S)` mask is built: CP attention knows the positions and
-applies causality itself. A padding `attention_mask` and `generate()` are
-refused at CP > 1.
+`--cp-comm-type` defaults to `p2p`, Megatron's default, which is refused until
+phase 3, so it has to be given for now. `--dropout` defaults to 0.1, which CP
+refuses. `train.py` checks the CP flags before `setup()` and the dataset
+load, and also refuses MoE and `--cuda-graph` with CP until phases 4 and 6.
 
-**`all_gather` attention.** K and V are all-gathered over the CP group with an
-autograd function whose backward is a reduce-scatter (each rank's K/V
-gradient is the sum of what every rank's queries contributed). The local
-queries then attend to the full K/V under a mask built from their real
-zigzag positions: query position `p` may see key position `q` iff `q ≤ p`.
-Same unfused math as today; memory for K/V is `O(S)` per rank, scores
-`O(S²/cp)`.
+**The batch.** [`model/context_parallel.py`](model/context_parallel.py)'s
+`get_batch_on_this_cp_rank` keeps chunks `r` and `2cp − 1 − r` of
+`input_ids` and `labels`. Labels are shifted *before* the split, so slicing
+both with the same index keeps every (input, label) pair together. The CP
+ranks of a DP replica load the *same* batch; the `DistributedSampler` keeps
+sharding over DP only. The single-stage trainer splits after the batch reaches
+the GPU. The pipeline splits in its micro-batch iterator, before the schedule
+sees the data, so the first stage (which embeds) and the last (which scores)
+hold the same tokens, and stages exchange `(B, S/cp, D)`, or `(B, S/cp/tp, D)`
+under SP.
+
+**RoPE and the mask.** Under CP the Transformer receives `S/cp` tokens and
+derives the global length `S = local · cp`. RoPE rotates by a token's position
+in the full sequence, so the rows of the full cos/sin table are picked at this
+rank's zigzag positions (Megatron's `get_pos_emb_on_this_cp_rank`). The
+causal mask is `(S/cp, S)`: this rank's queries against every key the
+all-gather returns, by real position. Both depend only on `S`, so the
+Transformer builds them once per sequence length and device, not every step,
+and keeps them out of the `state_dict`. A padding `attention_mask` and
+`generate()` are refused at CP > 1.
+
+**`all_gather` attention.** `_core_attention` gathers K and V over the CP
+group: stacked, so they travel in one `all_gather_into_tensor`, through an
+autograd function whose backward is a `reduce_scatter_tensor` (each rank's K/V
+gradient is the sum of what every rank's queries contributed). The gathered
+keys come in CP-rank order, each rank's in its own zigzag order, so key `j`
+sits at position `key_positions[j]`. Attention does not care about the order,
+only about which keys each query sees: query position `p` sees key position
+`q` iff `q ≤ p`. With S = 16 and CP = 2, the gathered keys are at positions
+`0-3, 12-15, 4-11`. Rank 0's query at position 13 sees `0-3, 12-13, 4-11`;
+its query at position 2 sees `0-2` only. No query's row is fully masked,
+since every query sees itself. The math is the same unfused math as before;
+K/V memory is `O(S)` per rank, the scores `O(S²/cp)`.
 
 **Loss and gradients.** Each CP rank takes the mean over its own tokens. The
 gradient on a weight replica is summed over DP × CP and divided by `dp·cp`:
@@ -440,16 +464,90 @@ gradient on a weight replica is summed over DP × CP and divided by `dp·cp`:
 because every CP rank holds the same number of tokens, so the mean of the
 local means is the mean over the sequence. Gradients that flow *between* CP
 ranks — a query on rank 0 attending to a key on rank 1 — arrive through the
-all-gather's backward, before any of this. All six grad-sync impls change only
-their group and divisor; buckets, overlap and the fused SP sum are untouched.
-The consistency check moves from DP to DP × CP. Logged loss is averaged over
-DP × CP and the token count multiplied by `dp·cp`.
+all-gather's backward, before any of this.
 
-**Checking it.** A new `tools/check_context_parallel.py` builds the model with
-identical weights at CP = 1 and CP > 1, feeds the same batch, and compares
-logits (reassembled from the zigzag pieces), loss and every parameter
-gradient after the sync. Then short training runs whose loss curves must
-overlay CP = 1's.
+In [`train/distributed.py`](train/distributed.py) that is two changes, shared
+by all six grad-sync impls:
+
+* `_data_parallel_group()`, the group dense gradients are summed over, is now
+  DP × CP. At EP = 1 the experts are reduced with the dense gradients, over
+  the same group. The EDP group already spans DP × CP / EP, from phase 1.
+* The divisor is `_num_replicas()`, which is `dp·cp`, where it was `dp`. The
+  bucket methods' `dp_size` parameter is renamed `num_replicas` to match.
+
+Buckets, overlap and the fused SP sum are untouched. Clipping needed nothing:
+CP shards no weight, so the TP × PP model-parallel group still holds exactly
+one copy of each gradient. `verify_parameter_consistency` checks dense
+weights across DP × CP. `all_reduce_mean` defaults to DP × CP, which makes the
+logged loss the mean over every token. The logged token count is multiplied
+by `dp·cp`, because `running_tokens` counts this rank's piece. The pipeline
+logs from CP rank 0, and its tokens-per-step still counts whole sequences per
+DP replica, which is unchanged under CP.
+
+RNG needs nothing either: dropout is 0, and the seeds have no CP offset, as in
+Megatron, so CP ranks draw identical initial weights, which the startup check
+confirms.
+
+### Checking it
+
+[`tools/check_context_parallel.py`](tools/check_context_parallel.py) builds
+two models from the same seed in one CP > 1 world: a reference with
+`context_parallel_size = 1`, which runs the whole sequence on every rank, and
+the CP model, which runs this rank's zigzag piece. It feeds both the same
+batch and checks:
+
+* that the split keeps exactly `zigzag_positions` and that the pieces tile the
+  sequence;
+* that the CP logits equal the reference's at this rank's positions;
+* that the mean of the CP losses equals the reference loss;
+* that every gradient equals the reference's, after the training code's own
+  `sync_gradients`.
+
+It runs in fp32 and in bf16. The reference's gradients are **not** sent
+through the sync: they are already the answer, and a wrong divisor would scale
+both sides alike and cancel.
+
+```bash
+torchrun --standalone --nproc-per-node 4 -m tools.check_context_parallel \
+    --context-parallel-size 2 --tensor-model-parallel-size 2 --sequence-parallel \
+    [--grad-sync-impl fused]
+```
+
+Results on 4 × H100. Every layout passed; the error shown is the worst
+relative gradient error in fp32 (bf16 stays under 9e-3 against a 3e-2
+tolerance):
+
+| Layout | fp32 grad err |
+| --- | --- |
+| CP 2 (DP 2) | 8.6e-7 |
+| CP 4 | 5.9e-7 |
+| CP 4, S = 128 | 1.0e-6 |
+| CP 2 × TP 2 | 7.7e-7 |
+| CP 2 × TP 2 + SP, each of the six grad-sync impls | 7.7e-7 |
+
+Two deliberately broken versions fail the check. Dividing by `dp` instead of
+`dp·cp` gives a relative gradient error of exactly 1.0. Using a plain
+lower-triangular mask over the gathered keys gives a logits error of about
+0.35.
+
+**Training runs.** 150 steps on wikitext, at `--seq-len 256 --num-layers 4
+--d-model 256 --num-heads 8 --dropout 0`, in bf16. Loss at step 150:
+
+| Run | Baseline | With CP |
+| --- | --- | --- |
+| CP = 1 vs the chapter 7 code, 1 GPU | 7.0185 | 7.0185 (bit-identical log) |
+| DP 2 vs DP 2 × CP 2 | 7.0018 | 7.0018 |
+| TP 2 + SP vs TP 2 + SP × CP 2, overlapped grad sync | 7.1001 | 7.1000 |
+| PP 2 vs PP 2 × CP 2, 4 micro-batches | 6.8812 | 6.8812 |
+| CP 2 vs CP 4 | 7.0768 | 7.0767 |
+
+The curves agree at every logged step, to about 1e-4. The pipeline's logged
+loss is a bf16 value, so it can differ in its last bf16 step.
+
+Compare against a baseline run under `torchrun`. A single-process run is not
+distributed, so its `DataLoader` shuffles without a `DistributedSampler`,
+which gives a different data order from any torchrun run at DP = 1. At step
+150, the 1-GPU run's 7.0185 against CP 2's 7.0768 is that difference, not CP.
 
 ---
 

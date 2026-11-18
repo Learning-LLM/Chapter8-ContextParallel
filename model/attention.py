@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import parallel_state as mpu
+from .context_parallel import gather_kv_from_context_parallel_region
 from .mappings import gather_from_sequence_parallel_region
 from .nvtx import nvtx_range
 from .random import tensor_model_parallel_rng
@@ -24,11 +25,27 @@ class MultiHeadAttention(nn.Module):
         dropout: float = 0.0,
         *,
         sequence_parallel: bool | None = None,
+        context_parallel_size: int = 1,
+        cp_comm_type: str = "p2p",
     ) -> None:
         super().__init__()
         tp = mpu.get_tensor_model_parallel_world_size()
         if d_model % tp != 0 or num_heads % tp != 0:
             raise ValueError("d_model and num_heads must be divisible by TP world size")
+        # context_parallel_size = 1 inside a CP > 1 world is allowed: such a
+        # model attends over whatever (whole) sequence it is given, which is
+        # what tools/check_context_parallel.py's reference model does.
+        if context_parallel_size not in (1, mpu.get_context_parallel_world_size()):
+            raise ValueError(
+                f"context_parallel_size ({context_parallel_size}) does not match the "
+                f"CP group ({mpu.get_context_parallel_world_size()})"
+            )
+        if context_parallel_size > 1 and cp_comm_type != "all_gather":
+            raise NotImplementedError(
+                f"cp_comm_type={cp_comm_type!r} is not implemented yet; use 'all_gather'"
+            )
+        self.context_parallel_size = context_parallel_size
+        self.cp_comm_type = cp_comm_type
 
         self.d_model = d_model
         self.num_heads = num_heads
@@ -102,7 +119,16 @@ class MultiHeadAttention(nn.Module):
         ``q``, ``k``, ``v`` and the result are ``(batch, heads/tp, seq, d_head)``.
         Everything before (projections, RoPE) and after (merge, out-proj) is
         position-wise; this is the only step that mixes tokens.
+
+        Under context parallelism ``seq`` is this CP rank's ``S / cp`` tokens.
+        ``all_gather`` fetches every rank's keys and values first, and
+        ``attn_mask`` is then ``(S / cp, S)``: this rank's queries against all
+        keys, causal by their real positions (built by the Transformer).
         """
+        if self.context_parallel_size > 1:
+            with nvtx_range("cp-all-gather-kv"):
+                k, v = gather_kv_from_context_parallel_region(k, v)
+
         with nvtx_range("qk-scores"):
             scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.d_head)
             if attn_mask is not None:
