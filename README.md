@@ -70,7 +70,7 @@ expects. The work is split into phases that each end in something testable.
 | [1](#phase-1--process-groups-and-configuration) | CP, DP × CP and TP × CP process groups; EP carved out of DP × CP; config fields and validation | ✅ done |
 | [2](#phase-2--the-batch-rope-loss-and-gradient-sync-with-all-gather-attention) | Zigzag batch split, RoPE positions, loss, gradient sync and logging over DP × CP, with `all_gather` attention as the reference | ✅ done |
 | [3](#phase-3--ring-attention-p2p) | `p2p` ring attention: custom forward/backward, load-balanced blocks, communication overlapped with compute | ✅ done |
-| [4](#phase-4--moe-under-context-parallelism) | MoE under CP: router statistics over TP × CP, aux-loss scale, EP across CP ranks | planned |
+| [4](#phase-4--moe-under-context-parallelism) | MoE under CP: router statistics over TP × CP, aux-loss scale, EP across CP ranks | ✅ done |
 | [5](#phase-5--composition-sp-pp-every-grad-sync-impl-checkpoints) | CP with SP, PP, every grad-sync impl, clipping, verification and checkpoints | planned |
 | [6](#phase-6--cuda-graphs) | `--cuda-graph` with CP | planned |
 | [7](#phase-7--flash-block-kernel-and-long-sequence-benchmarks) | A flash-attention block kernel, and throughput / memory at long sequence lengths | planned |
@@ -391,8 +391,8 @@ With `context_parallel_size > 1`, `__post_init__` refuses:
 * under sequence parallelism, `(max_seq_len / cp) % tp != 0` — SP then splits
   each CP rank's tokens across TP;
 * `dropout != 0` — see [the decisions](#decisions-for-this-chapter);
-* MoE, until [phase 4](#phase-4--moe-under-context-parallelism) (added in
-  phase 2).
+* `moe_compile_routing` (see [phase 4](#phase-4--moe-under-context-parallelism);
+  phases 2 and 3 refused MoE altogether).
 
 `initialize_model_parallel` refuses a world size not divisible by
 `TP · CP · PP`, and a DP × CP size not divisible by EP.
@@ -794,24 +794,76 @@ replica identical in every run.
 
 ## Phase 4 — MoE under context parallelism
 
-*Planned.* The experts themselves need nothing: they see tokens, wherever
-those came from. The router's load-balancing statistics do:
+The experts themselves need nothing: they see tokens, wherever those came
+from. EP across CP ranks (examples B and C) is the existing all-to-all
+dispatcher on the phase 1 groups, and expert gradients are summed over the
+expert-data-parallel group and divided by `dp · cp` like every other
+gradient. What changes is the router's load-balancing statistics
+(`model/moe/router.py`), and the scale their gradient starts from
+(`train/trainer.py`). `--moe-compile-routing` is refused under CP. Its fused
+graph computes the statistics without a collective.
 
-* The aux loss's per-expert token counts are summed over **TP × CP** (today:
-  TP under sequence-partitioned routing), and the token total becomes
-  `T_local · tp · cp`. Each rank's aux loss is then its share of the loss over
-  the whole sequence.
-* The z-loss coefficient is divided by `tp · cp`, for the same reason.
-* That share is `1/cp` of the sequence's loss, but the DP × CP gradient
-  average divides by `cp` again. So the aux-loss gradient scale (the
-  trainer's `aux_scale` tensor, and the pipeline path's `1/num_microbatches`)
-  is multiplied by `cp` — Megatron's `loss_scale * cp_size / num_microbatches`.
-* EP across CP ranks (examples B and C) uses the existing all-to-all
-  dispatcher on the new groups.
+### The statistics group
 
-**Checking it.** MoE runs at CP = 1 vs CP = 2, with EP = 1 and with EP > 1
-(including EP groups that span CP ranks): aux loss values, router gradients
-and loss curves.
+The load-balancing loss over `T` tokens is
+
+```
+aux = coeff · E / (k · T²) · Σ_e  P_e · f_e
+```
+
+Here `P_e` sums the router probabilities of expert `e` over the tokens, and
+`f_e` counts the tokens whose top-k includes `e`. Both are sums over the
+whole sequence, but a CP rank only routes its `S / cp` tokens of it. So the
+counts `f_e` are all-reduced over the ranks that together hold whole
+sequences, and `T` becomes the total over those ranks. The probabilities
+`P_e` stay local, because they carry the gradient. Each rank's `aux` is then
+the **share** of the whole sequence's loss that comes from its own tokens.
+The shares of all the ranks add up to the whole-sequence loss.
+
+Which ranks hold whole sequences depends on the dispatcher:
+
+| Routing sees | Statistics group | Size |
+| --- | --- | --- |
+| whole sequences (CP = 1, no SP-partitioned routing) | none | 1 |
+| a TP shard (alltoall dispatcher, TP > 1) | TP | `tp` |
+| a CP shard | CP | `cp` |
+| a TP shard of a CP shard | TP × CP (Megatron's `tp_cp_group`) | `tp · cp` |
+
+The z-loss is a mean over tokens, so its coefficient is divided by the
+group size. That turns each rank's mean over its own tokens into its share
+of the mean over the sequence. The value logged as `aux` is the whole
+sequence's, rebuilt from the all-reduced probability sums, which ride in the
+same all-reduce detached. So a CP run logs the same `aux` as an unsplit
+run.
+
+The router reads CP from the config, not from the process groups, as
+attention does. A CP = 1 model can then run inside a CP > 1 world. This is
+how the checker builds its reference, and an early version that read the
+process groups made that reference all-reduce over CP peers holding
+identical copies of the batch.
+
+### The aux-loss gradient scale
+
+The main loss and the aux loss reach the DP × CP average differently.
+Take CP = 2, where each rank holds half the tokens:
+
+* **Main loss:** each rank computes the mean over its own tokens. The
+  average of the two rank means is the mean over the sequence, so dividing
+  the summed gradient by `cp` is right.
+* **Aux loss:** each rank computes its share, and the two shares *add* to
+  the sequence's loss. The gradient wanted is the sum of the shares'
+  gradients, but the DP × CP sync divides that sum by `cp = 2`.
+
+So the backward scale the aux losses start from
+(`MoEAuxLossAutoScaler`) is multiplied by `cp`. On the single-stage path it
+is `cp`, times the GradScaler scale under fp16. On the pipeline path it is
+`cp / num_microbatches`. This is Megatron's
+`loss_scale * cp_size / num_microbatches`.
+
+
+
+
+
 
 ---
 

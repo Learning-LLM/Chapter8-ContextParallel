@@ -121,8 +121,8 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=1,
         help="Split each MoE layer's experts across this many data-parallel "
-        "ranks, which exchange tokens with an all-to-all. Must divide both "
-        "--num-moe-experts and the data-parallel size. Needs "
+        "(or context-parallel) ranks, which exchange tokens with an all-to-all. "
+        "Must divide both --num-moe-experts and DP x CP. Needs "
         "--moe-token-dispatcher-type alltoall.",
     )
     parser.add_argument(
@@ -399,8 +399,11 @@ def _check_context_parallel_args(args: argparse.Namespace) -> None:
         )
     if args.dropout != 0:
         problems.append(f"needs --dropout 0 (got {args.dropout})")
-    if args.num_moe_experts is not None:
-        problems.append("MoE is not supported with CP yet")
+    if args.num_moe_experts is not None and args.moe_compile_routing:
+        problems.append(
+            "--moe-compile-routing computes the aux loss's statistics inside one fused "
+            "graph, without the all-reduce over CP they need"
+        )
     if args.cuda_graph:
         problems.append("--cuda-graph is not supported with CP yet")
     if problems:

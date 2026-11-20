@@ -25,6 +25,17 @@ three things now span the TP group, as in Megatron:
 * the router weight is tagged ``sequence_parallel``, so its gradient (a
   partial sum, like a LayerNorm's under SP) is summed over TP.
 
+**Context parallelism.** Each CP rank routes only its piece of every
+sequence, so the same holds across CP: the statistics group grows to CP, or
+to TP x CP when the tokens are partitioned across TP as well (Megatron's
+``tp_cp_group``). The counts are summed over it, the token total is
+``T_local`` times its size and the z-loss coefficient is divided by it. The
+router weight's CP partial sums need no tagging: CP ranks are weight
+replicas, so the DP x CP gradient sum covers them. That sum is divided by
+``cp`` like every gradient, which the trainer undoes for the aux losses by
+multiplying their backward scale by ``cp`` (see
+:class:`~model.moe.moe_utils.MoEAuxLossAutoScaler`).
+
 **Token dropping.** With ``moe_expert_capacity_factor`` each expert keeps at
 most ``capacity`` of this rank's tokens, after the top-k; with
 ``moe_pad_expert_input_to_capacity`` exactly that many (see
@@ -78,6 +89,21 @@ class TopKRouter(nn.Module):
         if self.sequence_partitioned:
             self.weight.sequence_parallel = True
 
+        # The ranks whose tokens together make up whole sequences: the aux
+        # loss's statistics are summed over them. None when this rank's
+        # tokens already are whole sequences. CP is read from the config, not
+        # the process groups: a CP = 1 model may run inside a CP > 1 world.
+        cp_size = config.context_parallel_size
+        if self.sequence_partitioned and cp_size > 1:
+            self.stats_group = mpu.get_tensor_and_context_parallel_group()
+        elif self.sequence_partitioned:
+            self.stats_group = mpu.get_tensor_model_parallel_group()
+        elif cp_size > 1:
+            self.stats_group = mpu.get_context_parallel_group()
+        else:
+            self.stats_group = None
+        self.stats_group_size = (self.tp_size if self.sequence_partitioned else 1) * cp_size
+
     def capacity(self, num_tokens: int) -> int | None:
         """Rows per expert from this rank's ``num_tokens`` tokens; ``None`` when dropless."""
         if self.config.moe_expert_capacity_factor is None:
@@ -106,9 +132,9 @@ class TopKRouter(nn.Module):
 
     def _apply_z_loss(self, logits: torch.Tensor) -> torch.Tensor:
         if self.z_loss_coeff is not None and self.z_loss_coeff > 0 and self.training:
-            coeff = self.z_loss_coeff
-            if self.sequence_partitioned:
-                coeff = coeff / self.tp_size
+            # This rank's mean over its tokens, as its share of the mean over
+            # the whole sequence.
+            coeff = self.z_loss_coeff / self.stats_group_size
             z_loss = z_loss_func(logits, coeff)
             logits = MoEAuxLossAutoScaler.apply(logits, z_loss)
         return logits
@@ -132,14 +158,14 @@ class TopKRouter(nn.Module):
         tokens_per_expert = aux_routing_map.sum(dim=0)
         num_tokens = logits.shape[0]
         sequence_probs = None
-        if self.sequence_partitioned:
+        if self.stats_group is not None:
             # One all-reduce carries what the loss needs (the counts) and what
             # only the logged value needs (the probability sums, detached).
             stats = torch.cat([tokens_per_expert.float(), scores.detach().sum(dim=0)])
-            dist.all_reduce(stats, group=mpu.get_tensor_model_parallel_group())
+            dist.all_reduce(stats, group=self.stats_group)
             tokens_per_expert = stats[: self.num_experts]
             sequence_probs = stats[self.num_experts :].unsqueeze(0)
-            num_tokens = num_tokens * self.tp_size
+            num_tokens = num_tokens * self.stats_group_size
         aux_loss = switch_load_balancing_loss_func(
             probs=scores,
             tokens_per_expert=tokens_per_expert,
@@ -152,7 +178,7 @@ class TopKRouter(nn.Module):
             save_aux_loss_for_logging(aux_loss / self.aux_loss_coeff)
         else:
             # This rank's aux_loss is only its tokens' share; log the whole
-            # sequence's, as the all-gather path does.
+            # sequence's, as an unpartitioned run would.
             save_aux_loss_for_logging(
                 switch_load_balancing_loss_func(
                     probs=sequence_probs,

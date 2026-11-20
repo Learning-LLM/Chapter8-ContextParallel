@@ -355,11 +355,14 @@ def _train_single_stage(
     running_tokens = 0
 
     # The scale MoEAuxLossAutoScaler multiplies the aux-loss gradient by: the
-    # fp16 GradScaler scale, or 1.0 for bf16/fp32. One tensor for the whole run,
-    # updated in place. A captured backward reads it at a fixed address, and
-    # building a fresh one each step with torch.tensor(..., device=...) was a
-    # pageable host-to-device copy, which synchronizes the stream.
-    aux_scale = torch.ones((), device=device)
+    # fp16 GradScaler scale, or 1.0 for bf16/fp32, times CP (each CP rank's
+    # aux loss is a share of the sequence's, not a mean; see the autoscaler).
+    # One tensor for the whole run, updated in place. A captured backward
+    # reads it at a fixed address, and building a fresh one each step with
+    # torch.tensor(..., device=...) was a pageable host-to-device copy, which
+    # synchronizes the stream.
+    cp_size = mpu.get_context_parallel_world_size()
+    aux_scale = torch.full((), float(cp_size), device=device)
     MoEAuxLossAutoScaler.set_loss_scale(aux_scale)
 
     graphed = (
@@ -432,7 +435,7 @@ def _train_single_stage(
                 # during backward by MoEAuxLossAutoScaler. The scale it injects must
                 # match the gradient the main loss starts backward with.
                 if scaler.is_enabled():
-                    aux_scale.fill_(scaler.get_scale())
+                    aux_scale.fill_(scaler.get_scale() * cp_size)
 
                 # Autograd replays the graph from C++, so the module-level ranges
                 # do not nest under here: everything backward launches lands in
@@ -613,8 +616,11 @@ def _train_pipeline(
 
     # The pipeline path uses bf16 (no GradScaler) and scales each micro-batch
     # loss by 1/num_microbatches, so the main backward starts with that grad.
-    # The MoE aux loss gradient (injected by MoEAuxLossAutoScaler) must match.
-    MoEAuxLossAutoScaler.set_loss_scale(torch.tensor(1.0 / num_microbatches, device=device))
+    # The MoE aux loss gradient (injected by MoEAuxLossAutoScaler) must match,
+    # times CP: Megatron's loss_scale * cp_size / num_microbatches.
+    MoEAuxLossAutoScaler.set_loss_scale(
+        torch.tensor(mpu.get_context_parallel_world_size() / num_microbatches, device=device)
+    )
     capture = CaptureRange.from_args(args, device)
 
     for step in range(args.num_steps):

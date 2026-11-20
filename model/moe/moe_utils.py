@@ -197,7 +197,11 @@ class MoEAuxLossAutoScaler(torch.autograd.Function):
 
     ``main_loss_backward_scale`` must match the gradient the main loss starts its
     backward with (1.0 for plain mean loss, ``1/num_microbatches`` for the
-    pipeline path, or the GradScaler scale under fp16).
+    pipeline path, or the GradScaler scale under fp16), times the CP size.
+    Under CP each rank's aux loss is its *share* of the whole sequence's,
+    while the main loss is its own tokens' *mean*; both are then averaged
+    over DP x CP, which only suits the means (Megatron's
+    ``loss_scale * cp_size / num_microbatches``).
     """
 
     main_loss_backward_scale: torch.Tensor | None = None

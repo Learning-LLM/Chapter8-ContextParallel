@@ -200,10 +200,10 @@ class TransformerConfig:
             raise ValueError(
                 f"context_parallel_size > 1 needs dropout = 0 (got {self.dropout})"
             )
-        # The router's load statistics and the aux-loss gradient scale must
-        # span the CP group, which they do not yet.
-        if self.num_moe_experts is not None:
-            raise NotImplementedError("MoE with context_parallel_size > 1 is not supported yet")
+        # Each CP rank routes its piece of the sequence, and the aux loss
+        # needs a CP all-reduce that the fused routing graph cannot contain.
+        if self.num_moe_experts is not None and self.moe_compile_routing:
+            raise ValueError("moe_compile_routing is not supported with context_parallel_size > 1")
 
     def _validate_token_dropping(self) -> None:
         if self.moe_pad_expert_input_to_capacity and self.moe_expert_capacity_factor is None:
