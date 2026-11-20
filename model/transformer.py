@@ -120,12 +120,13 @@ class Transformer(nn.Module):
 
     def _context_parallel_tables(
         self, seq_len: int, device: torch.device
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """``(cos, sin, attn_mask)`` for this CP rank's tokens of a ``seq_len`` sequence.
 
         RoPE rotates by a token's position in the *full* sequence, so the
         rows are picked from the full table at this rank's zigzag positions
-        (Megatron's ``get_pos_emb_on_this_cp_rank``).
+        (Megatron's ``get_pos_emb_on_this_cp_rank``). The mask is for
+        ``all_gather`` only; ring attention derives causality from the layout.
         """
         key = (seq_len, device)
         if key not in self._cp_tables:
@@ -133,11 +134,12 @@ class Transformer(nn.Module):
             cp_rank = mpu.get_context_parallel_rank()
             positions = zigzag_positions(seq_len, cp_size, cp_rank, device)
             cos, sin = self.rotary(seq_len)
-            self._cp_tables[key] = (
-                cos[positions],
-                sin[positions],
-                all_gather_causal_mask(seq_len, cp_size, cp_rank, device),
+            mask = (
+                all_gather_causal_mask(seq_len, cp_size, cp_rank, device)
+                if self.config.cp_comm_type == "all_gather"
+                else None
             )
+            self._cp_tables[key] = (cos[positions], sin[positions], mask)
         return self._cp_tables[key]
 
     def _maybe_shard_sequence(self, x: torch.Tensor) -> torch.Tensor:

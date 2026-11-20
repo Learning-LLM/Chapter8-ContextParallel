@@ -106,7 +106,7 @@ def parse_args() -> argparse.Namespace:
         help="How attention reaches the other CP ranks' keys and values. "
         "'all_gather': gather them all, then attend (reference). 'p2p': pass "
         "them around a ring, overlapping each transfer with a block of "
-        "attention (phase 3, not implemented yet).",
+        "attention (ring attention; O(S/cp) K/V memory per rank).",
     )
 
     # --- Mixture of experts ------------------------------------------------- #
@@ -399,8 +399,6 @@ def _check_context_parallel_args(args: argparse.Namespace) -> None:
         )
     if args.dropout != 0:
         problems.append(f"needs --dropout 0 (got {args.dropout})")
-    if args.cp_comm_type == "p2p":
-        problems.append("--cp-comm-type p2p is not implemented yet (use all_gather)")
     if args.num_moe_experts is not None:
         problems.append("MoE is not supported with CP yet")
     if args.cuda_graph:

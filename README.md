@@ -40,6 +40,12 @@ PyTorch instead, and keeps everything else as close to Megatron as possible.
 - [Phase 2 — The batch, RoPE, loss and gradient sync, with all-gather attention](#phase-2--the-batch-rope-loss-and-gradient-sync-with-all-gather-attention)
   - [Checking it](#checking-it)
 - [Phase 3 — Ring attention (`p2p`)](#phase-3--ring-attention-p2p)
+  - [Balanced blocks](#balanced-blocks)
+  - [Forward: merging blocks](#forward-merging-blocks)
+  - [Backward](#backward)
+  - [Precision](#precision)
+  - [Overlap](#overlap)
+  - [Checking it](#checking-it-1)
 - [Phase 4 — MoE under context parallelism](#phase-4--moe-under-context-parallelism)
 - [Phase 5 — Composition: SP, PP, every grad-sync impl, checkpoints](#phase-5--composition-sp-pp-every-grad-sync-impl-checkpoints)
 - [Phase 6 — CUDA graphs](#phase-6--cuda-graphs)
@@ -63,7 +69,7 @@ expects. The work is split into phases that each end in something testable.
 | [0](#phase-0--the-core-attention-seam) | The core attention (scores, softmax, `@ v`) as its own method, the hook every CP variant plugs into | ✅ done |
 | [1](#phase-1--process-groups-and-configuration) | CP, DP × CP and TP × CP process groups; EP carved out of DP × CP; config fields and validation | ✅ done |
 | [2](#phase-2--the-batch-rope-loss-and-gradient-sync-with-all-gather-attention) | Zigzag batch split, RoPE positions, loss, gradient sync and logging over DP × CP, with `all_gather` attention as the reference | ✅ done |
-| [3](#phase-3--ring-attention-p2p) | `p2p` ring attention: custom forward/backward, load-balanced blocks, communication overlapped with compute | planned |
+| [3](#phase-3--ring-attention-p2p) | `p2p` ring attention: custom forward/backward, load-balanced blocks, communication overlapped with compute | ✅ done |
 | [4](#phase-4--moe-under-context-parallelism) | MoE under CP: router statistics over TP × CP, aux-loss scale, EP across CP ranks | planned |
 | [5](#phase-5--composition-sp-pp-every-grad-sync-impl-checkpoints) | CP with SP, PP, every grad-sync impl, clipping, verification and checkpoints | planned |
 | [6](#phase-6--cuda-graphs) | `--cuda-graph` with CP | planned |
@@ -415,9 +421,9 @@ torchrun --standalone --nproc-per-node 4 -m train.train \
     --tensor-model-parallel-size 2 --sequence-parallel --seq-len 256
 ```
 
-`--cp-comm-type` defaults to `p2p`, Megatron's default, which is refused until
-phase 3, so it has to be given for now. `--dropout` defaults to 0.1, which CP
-refuses. `train.py` checks the CP flags before `setup()` and the dataset
+`--cp-comm-type` defaults to `p2p`, Megatron's default, which arrives in
+[phase 3](#phase-3--ring-attention-p2p); this phase is about `all_gather`.
+`--dropout` defaults to 0.1, which CP refuses. `train.py` checks the CP flags before `setup()` and the dataset
 load, and also refuses MoE and `--cuda-graph` with CP until phases 4 and 6.
 
 **The batch.** [`model/context_parallel.py`](model/context_parallel.py)'s
@@ -503,19 +509,35 @@ batch and checks:
 * that every gradient equals the reference's, after the training code's own
   `sync_gradients`.
 
-It runs in fp32 and in bf16. The reference's gradients are **not** sent
-through the sync: they are already the answer, and a wrong divisor would scale
-both sides alike and cancel.
+The reference's gradients are **not** sent through the sync: they are
+already the answer, and a wrong divisor would scale both sides alike and
+cancel.
+
+It runs in fp32 and in bf16, with different criteria:
+
+* **fp32**: the CP model must match the reference outright, to a relative
+  max-element error of 2e-5.
+* **bf16**: two bf16 computations that round in different places can't be
+  held to a fixed tolerance against each other. Some gradients are pure
+  rounding noise; `k_proj.bias`'s is exactly zero in exact arithmetic,
+  because a shift shared by every key cancels in the softmax. So both bf16
+  models are measured against the **fp32** reference, as relative norm errors
+  `‖x − exact‖ / ‖exact‖`, and the CP model's error must stay within **2×**
+  the reference model's own. This criterion arrived in phase 3, where it
+  caught a real precision loss in the first version of ring attention.
+
+`--verbose` prints every tensor's bf16 errors side by side.
 
 ```bash
 torchrun --standalone --nproc-per-node 4 -m tools.check_context_parallel \
+    --cp-comm-type all_gather \
     --context-parallel-size 2 --tensor-model-parallel-size 2 --sequence-parallel \
-    [--grad-sync-impl fused]
+    [--grad-sync-impl fused] [--verbose]
 ```
 
-Results on 4 × H100. Every layout passed; the error shown is the worst
-relative gradient error in fp32 (bf16 stays under 9e-3 against a 3e-2
-tolerance):
+Results on 4 × H100 with `all_gather`. Every layout passed; the error shown is
+the worst relative gradient error in fp32. In bf16, the CP model's error stays
+within 1.1–1.2× the reference's:
 
 | Layout | fp32 grad err |
 | --- | --- |
@@ -553,37 +575,220 @@ which gives a different data order from any torchrun run at DP = 1. At step
 
 ## Phase 3 — Ring attention (`p2p`)
 
-*Planned.* Megatron's default. Instead of gathering every K/V block, each rank
-passes its block to the next rank in the CP ring, `cp − 1` times, and computes
-attention against whichever block it holds while the next one is in flight.
+Megatron's default, and now this chapter's. Instead of gathering every K/V
+block, each rank passes its block to the next rank in the CP ring, `cp − 1`
+times, and computes attention against whichever block it holds while the
+next one is in flight. K/V memory per rank stays `O(S / cp)`, where
+`all_gather` holds all `O(S)`.
 
-**Balanced blocks.** With the zigzag split, the step at which a block arrives
-decides which part of it is needed — and every step does the same amount of
-work:
+```bash
+torchrun --standalone --nproc-per-node 4 -m train.train \
+    --context-parallel-size 4 --dropout 0 --seq-len 256    # --cp-comm-type p2p is the default
+```
 
-| K/V from | Which queries | Which keys | Mask |
+The code is `ring_attention` in
+[`model/context_parallel.py`](model/context_parallel.py), which
+`MultiHeadAttention._core_attention` calls when `cp_comm_type == "p2p"`. No
+mask is passed: the Transformer builds the `(S/cp, S)` mask only for
+`all_gather`, because the ring knows the causal pattern from the zigzag
+layout.
+
+### Balanced blocks
+
+At ring step `i`, rank `r` holds the K/V block of rank `src = (r − i) mod cp`.
+With the zigzag split, whether `src` is `r`, lower or higher decides which
+part of that block `r`'s queries may see:
+
+| K/V from | Which queries participate (current rank) | Which k/v it attends to | Mask |
 | --- | --- | --- | --- |
 | this rank (step 0) | all | all | causal on the local `[early, late]` concatenation — which is exactly right |
 | a lower CP rank | all | its **early** chunk only | none |
 | a higher CP rank | the **late** chunk only | all | none |
 
-**Merging.** Each block returns its output and log-sum-exp; the running result
-is merged with the standard online-softmax rescaling.
+**A worked example: S = 16, CP = 4.** The sequence is cut into `2·cp = 8`
+chunks of 2 tokens. Rank `r` keeps chunk `r` (its **early** chunk) and chunk
+`7 − r` (its **late** chunk):
 
-**Backward.** A custom `autograd.Function`: each block's gradients are computed
-from the *final* output and log-sum-exp, the K/V blocks travel the ring again,
-and the K/V gradients travel with them so they end on the rank that owns those
-tokens.
+| Rank | Early chunk | Late chunk | Positions held |
+| --- | --- | --- | --- |
+| 0 | c0 | c7 | 0 1, 14 15 |
+| 1 | c1 | c6 | 2 3, 12 13 |
+| 2 | c2 | c5 | 4 5, 10 11 |
+| 3 | c3 | c4 | 6 7, 8 9 |
 
-**Overlap.** The `batch_isend_irecv` for step `i + 1` is issued before step
-`i`'s compute. With `CUDA_DEVICE_MAX_CONNECTIONS=1` there is a single hardware
-queue, so overlap only happens if the transfer is *launched first*; this gets
-verified in an Nsight trace rather than assumed. Unlike the pipeline's
-`_communicate`, the ring must never call `torch.cuda.synchronize()`.
+Take **rank 1**: its queries sit at positions 2, 3, 12, 13. Causality says
+query position `p` may see key position `q` only if `q ≤ p`. Here are its
+queries against every key, grouped by the rank that owns the key (✓ visible,
+· masked):
 
-**Checking it.** Forward and backward against `all_gather` and against
-full-sequence attention, at CP = 2 and 4, then the phase 2 equivalence tool
-and loss curves with `--cp-comm-type p2p`.
+```
+                 rank 0      rank 1      rank 2      rank 3
+key pos →      0 1 14 15   2 3 12 13   4 5 10 11   6 7 8 9
+query  2       ✓ ✓  ·  ·   ✓ ·  ·  ·   · ·  ·  ·   · · · ·
+query  3       ✓ ✓  ·  ·   ✓ ✓  ·  ·   · ·  ·  ·   · · · ·
+query 12       ✓ ✓  ·  ·   ✓ ✓  ✓  ·   ✓ ✓  ✓  ✓   ✓ ✓ ✓ ✓
+query 13       ✓ ✓  ·  ·   ✓ ✓  ✓  ✓   ✓ ✓  ✓  ✓   ✓ ✓ ✓ ✓
+```
+
+Each column group is one row of the table above:
+
+* **Own block (step 0).** Rank 1's keys 2, 3, 12, 13 are in the same order as
+  its queries, and that order is increasing, so the ordinary lower-triangular
+  mask on the local indices is exactly right. This is the only masked block.
+* **A lower rank (rank 0).** Keys 0 and 1, rank 0's early chunk, come before
+  every rank 1 query, so all four queries see them. Keys 14 and 15, its late
+  chunk, come after every rank 1 query, so none do. The visible part is **all
+  queries × rank 0's early chunk**, a full rectangle with no mask.
+* **A higher rank (ranks 2 and 3).** Rank 2's keys 4, 5, 10, 11 come after rank
+  1's early queries (2 and 3) and before its late queries (12 and 13). The
+  visible part is **rank 1's late queries × all of rank 2's keys**, again a full
+  rectangle. Rank 3 is the same.
+
+It holds for every pair of ranks. For a lower rank `j < r`, j's early chunk
+`c_j` comes before anything r holds, and j's late chunk `c_{2cp−1−j}` comes
+after r's late chunk. For a higher rank `j > r`, both of j's chunks lie
+strictly between r's two chunks, since `r < j` and `2cp−1−j < 2cp−1−r`.
+
+This matters in two ways. Every off-diagonal step is a dense, unmasked
+attention. And every off-diagonal step is exactly **half a block**, either half
+the keys or half the queries, on every rank at every step, which is what the
+zigzag split is for. A contiguous split would leave rank 0 almost idle and the
+last rank doing most of the work.
+
+### Forward: merging blocks
+
+Each block's attention returns its output, normalized within the block, and
+its log-sum-exp (LSE). The running result is merged with the online-softmax
+rule, in fp32:
+
+```
+lse_new = logaddexp(lse, lse_block)
+out     = out · exp(lse − lse_new) + out_block · exp(lse_block − lse_new)
+```
+
+For a higher-rank block only the late half of `out` and `lse` is updated, in
+place through views. The diagonal block initializes both, so no `−inf`
+placeholder is ever merged.
+
+### Backward
+
+A custom `autograd.Function`. Each block's gradients are computed from the
+**final** `out` and `lse`. `P = exp(scores − lse_final)` is that block's
+share of the full softmax, so per-block gradients simply add, as in
+flash-attention's backward:
+
+```
+dV = Pᵀ dO     dP = dO Vᵀ     dS = P ⊙ (dP − delta) · scale     dQ = dS K     dK = dSᵀ Q
+delta = rowsum(dO ⊙ out)
+```
+
+The K/V blocks travel the ring again, and **the dK/dV of each block travels
+with it**. At step `i`, rank `r` adds its share to the block it holds and
+passes the accumulated gradient on. After the last step, rank `r` holds the
+block of rank `r + 1`, so one final hop delivers each block's complete
+gradient to its owner. That is `cp` gradient hops against `cp − 1` K/V hops.
+The gradient is sent in fp32, so the `cp`-way sum is not rounded at every
+hop.
+
+### Precision
+
+The first version passed the fp32 check but in bf16 was 2.3–4.4× less
+accurate than the unsplit model, where `all_gather` stays within about 1.2×.
+The bf16 criterion in the checker, against the fp32 reference, was
+introduced to measure exactly this. Two causes, two fixes:
+
+* **Rounded partial results.** A bf16 `torch.matmul` accumulates in fp32
+  but rounds its *result* to bf16. The ring adds up `cp` partial results per
+  output: block outputs, dQ, and the dK/dV that travel the ring. Rounding
+  each one costs `cp` roundings where unsplit attention pays one. The fix is
+  `torch.bmm(..., out_dtype=torch.float32)`: the same tensor-core kernel,
+  with the fp32 result kept (`_matmul_fp32`).
+* **`delta` from a rounded output.** `dP − delta` nearly cancels, so the
+  error in `out` is amplified. The forward keeps its fp32 `out` for the
+  backward (`B · H · S/cp · D` fp32 per layer, like the LSE) and returns a
+  bf16 copy.
+
+After both fixes, `p2p`'s bf16 error is 1.2–1.6× the unsplit model's.
+Restoring the per-block rounding is one of the negative controls below, and
+it fails the check at 2.4×.
+
+Inside `ring_attention`, autocast is turned off. The inputs are first cast to
+the autocast dtype: under bf16 autocast, RoPE leaves `q` and `k` in fp32 and
+`v` in bf16, and autocast would have cast them for the matmul anyway.
+
+### Overlap
+
+The `batch_isend_irecv` for step `i + 1` is launched **before** step `i`'s
+compute. NCCL runs on its own stream, and `wait()` only makes the compute
+stream wait, so the host never blocks. With `CUDA_DEVICE_MAX_CONNECTIONS=1`
+there is a single hardware queue, so overlap only happens if the transfer is
+launched first. There is no `torch.cuda.synchronize()` anywhere in the ring.
+In the backward, the next K/V hop goes out before the step's compute. The
+gradient hop can only go out after it, so receiving the previous rank's
+gradient overlaps this step's compute instead.
+
+Double buffers are safe without extra synchronization: a receive into the
+buffer that the last step's compute read is enqueued on the NCCL stream after
+an event on the compute stream, so it can't start before that compute
+finishes.
+
+Measured on 4 × H100 (NVLink), CP = 4, B = 1, 16 heads, `d_head` 64, bf16,
+forward plus backward of one attention layer. "Compute only" replaces each
+hop with a local copy:
+
+| S | `CUDA_DEVICE_MAX_CONNECTIONS` | ring | compute only | exposed comm | `all_gather` (unfused) |
+| --- | --- | --- | --- | --- | --- |
+| 8k | 1 | 10.88 ms | 10.40 ms | 0.48 ms (4.4%) | 8.89 ms |
+| 8k | 8 | 10.62 ms | 10.39 ms | 0.23 ms (2.2%) | 8.89 ms |
+| 32k | 1 | 153.0 ms | 151.2 ms | 1.79 ms (1.2%) | — |
+| 32k | 8 | 152.1 ms | 151.2 ms | 0.93 ms (0.6%) | — |
+
+An Nsight trace at S = 32k shows 10 NCCL kernels per layer, as designed: 3
+K/V hops forward, then 3 K/V and 4 gradient hops backward. With one connection,
+77–80% of NCCL kernel time runs concurrently with attention kernels; with 8
+connections, 93–94%. What can't overlap is mainly the final gradient hop,
+which has no compute left behind it.
+
+The ring's *compute* is slower than the unfused `all_gather` path at 8k
+(10.4 vs 8.9 ms). The math block kernel recomputes the scores in the backward
+and does the softmax in fp32 elementwise ops. That is what the flash block
+kernel of [phase 7](#phase-7--flash-block-kernel-and-long-sequence-benchmarks)
+is for; the communication is already hidden.
+
+### Checking it
+
+`tools/check_context_parallel.py` defaults to `--cp-comm-type p2p`. On
+4 × H100 every layout passed. fp32 gradients match to about 1e-6 (worst
+1.6e-6). bf16 error is 1.2–1.6× the unsplit model's, within the 2× bound.
+The layouts:
+
+* CP 2 and CP 4, at S = 64, 128 and 512;
+* CP 2 alongside DP 2;
+* CP 2 × TP 2;
+* CP 2 × TP 2 + SP under each of the six grad-sync impls.
+
+Three deliberately broken rings fail the check:
+
+* treating higher-rank blocks like lower-rank ones gives a logits error of
+  0.82;
+* halving the returned dK (standing in for a lost gradient hop) gives a
+  gradient error of 0.5;
+* restoring the per-block bf16 rounding gives 2.4× the reference's bf16
+  error.
+
+**Training runs**, with the same settings as phase 2 (150 steps, bf16). Loss
+at step 150:
+
+| Baseline | With `p2p` |
+| --- | --- |
+| CP 2, `all_gather`: 7.0768 | CP 2: 7.0767; CP 4: 7.0767 |
+| TP 2 + SP: 7.1001 | CP 2 × TP 2 + SP, overlapped grad sync: 7.1000 |
+| DP 2: 7.0018 | CP 2 × DP 2: 7.0018 |
+| PP 2, 4 micro-batches: 6.8812 | PP 2 × CP 2: 6.8812 |
+
+The curves agree at every logged step to about 1e-4, apart from the
+pipeline's bf16-rounded logged loss. The final consistency check finds every
+replica identical in every run.
 
 ---
 

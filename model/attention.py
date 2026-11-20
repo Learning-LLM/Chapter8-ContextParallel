@@ -9,7 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import parallel_state as mpu
-from .context_parallel import gather_kv_from_context_parallel_region
+from .context_parallel import gather_kv_from_context_parallel_region, ring_attention
 from .mappings import gather_from_sequence_parallel_region
 from .nvtx import nvtx_range
 from .random import tensor_model_parallel_rng
@@ -39,10 +39,6 @@ class MultiHeadAttention(nn.Module):
             raise ValueError(
                 f"context_parallel_size ({context_parallel_size}) does not match the "
                 f"CP group ({mpu.get_context_parallel_world_size()})"
-            )
-        if context_parallel_size > 1 and cp_comm_type != "all_gather":
-            raise NotImplementedError(
-                f"cp_comm_type={cp_comm_type!r} is not implemented yet; use 'all_gather'"
             )
         self.context_parallel_size = context_parallel_size
         self.cp_comm_type = cp_comm_type
@@ -121,10 +117,16 @@ class MultiHeadAttention(nn.Module):
         position-wise; this is the only step that mixes tokens.
 
         Under context parallelism ``seq`` is this CP rank's ``S / cp`` tokens.
+        ``p2p`` hands the whole step to ring attention, which knows the
+        causal pattern from the zigzag layout (``attn_mask`` is ``None``).
         ``all_gather`` fetches every rank's keys and values first, and
         ``attn_mask`` is then ``(S / cp, S)``: this rank's queries against all
         keys, causal by their real positions (built by the Transformer).
         """
+        if self.context_parallel_size > 1 and self.cp_comm_type == "p2p":
+            with nvtx_range("cp-ring-attention"):
+                return ring_attention(q, k, v, 1.0 / math.sqrt(self.d_head))
+
         if self.context_parallel_size > 1:
             with nvtx_range("cp-all-gather-kv"):
                 k, v = gather_kv_from_context_parallel_region(k, v)
