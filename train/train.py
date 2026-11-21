@@ -285,8 +285,8 @@ def parse_args() -> argparse.Namespace:
         "every step (gradient sync and the optimizer stay eager). Needs static "
         "shapes and no host syncs inside the step: pp=1, dropout 0, bf16, a grad "
         "sync that does not fire from backward hooks, and for MoE "
-        "--moe-grouped-gemm plus --moe-compile-routing (all-gather dispatcher) "
-        "or, with TP or EP > 1, drop-and-pad (all-to-all dispatcher).",
+        "--moe-grouped-gemm plus --moe-compile-routing (all-gather dispatcher, "
+        "CP = 1 only) or, with TP or EP > 1, drop-and-pad (all-to-all dispatcher).",
     )
     parser.add_argument(
         "--cuda-graph-warmup-steps",
@@ -361,7 +361,14 @@ def _check_cuda_graph_args(args: argparse.Namespace) -> None:
     ):
         problems.append(
             "the eager all-gather dispatcher's unpermute has a data-dependent shape "
-            "(masked_select) (needs --moe-compile-routing)"
+            "(masked_select) ("
+            + (
+                "needs --moe-compile-routing, which CP does not support: use "
+                "--moe-token-dispatcher-type alltoall"
+                if args.context_parallel_size > 1
+                else "needs --moe-compile-routing"
+            )
+            + ")"
         )
     if args.moe_token_dispatcher_type == "alltoall" and not args.moe_pad_expert_input_to_capacity:
         if args.moe_expert_capacity_factor is not None:
@@ -404,8 +411,6 @@ def _check_context_parallel_args(args: argparse.Namespace) -> None:
             "--moe-compile-routing computes the aux loss's statistics inside one fused "
             "graph, without the all-reduce over CP they need"
         )
-    if args.cuda_graph:
-        problems.append("--cuda-graph is not supported with CP yet")
     if problems:
         raise SystemExit("--context-parallel-size: " + "; ".join(problems))
 

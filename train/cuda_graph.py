@@ -29,6 +29,19 @@ Everything below follows from "the pointers are frozen":
   :class:`~model.moe.moe_utils.MoEAuxLossAutoScaler` multiplies by in backward
   is one such tensor: the trainer allocates it once and never replaces it.
 
+Context parallelism fits these rules without changes to the graph itself:
+
+* The zigzag split runs in the trainer, before the batch is copied into the
+  static inputs, so the graph only ever sees ``(B, S/cp)`` tokens.
+* The RoPE rows at the zigzag positions, the ``all_gather`` mask and the
+  ring's local causal mask are cached when first built, which happens in
+  the warmup steps; the capture reads the cached tensors.
+* The ring's ``batch_isend_irecv`` and the ``all_gather`` collectives are
+  NCCL work like any other: they run on NCCL's stream, and ``wait()`` only
+  makes the capturing stream wait for them, which the capture records as a
+  dependency. The warmup steps make the first ring hop, which is where NCCL
+  sets up its point-to-point connections. Doing that mid-capture would fail.
+
 What stays outside the graph is everything that changes between steps in ways
 a frozen recording cannot follow: the learning rate (a Python float), the data
 loader, the gradient all-reduce across data-parallel ranks, clipping and the

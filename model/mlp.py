@@ -37,8 +37,11 @@ class MLP(nn.Module):
         x = self.act(x)
         # fc1 output is the column-parallel (split ``d_ff``) hidden state: use the
         # tp-rank-offset RNG so the dropout mask over the full d_ff is i.i.d.
-        with tensor_model_parallel_rng():
-            x = self.dropout(x)
+        # p == 0 draws nothing, so skip the fork, as attention does: swapping
+        # generator states is illegal inside a CUDA graph capture.
+        if self.dropout.p > 0:
+            with tensor_model_parallel_rng():
+                x = self.dropout(x)
         x = self.fc2(x)
         # After fc2 the activation is outside the tensor-parallel region (all-reduced
         # to a replicated tensor, or reduce-scattered to a sequence shard under SP),

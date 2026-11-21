@@ -71,8 +71,8 @@ expects. The work is split into phases that each end in something testable.
 | [2](#phase-2--the-batch-rope-loss-and-gradient-sync-with-all-gather-attention) | Zigzag batch split, RoPE positions, loss, gradient sync and logging over DP × CP, with `all_gather` attention as the reference | ✅ done |
 | [3](#phase-3--ring-attention-p2p) | `p2p` ring attention: custom forward/backward, load-balanced blocks, communication overlapped with compute | ✅ done |
 | [4](#phase-4--moe-under-context-parallelism) | MoE under CP: router statistics over TP × CP, aux-loss scale, EP across CP ranks | ✅ done |
-| [5](#phase-5--composition-sp-pp-every-grad-sync-impl-checkpoints) | CP with SP, PP, every grad-sync impl, clipping, verification and checkpoints | planned |
-| [6](#phase-6--cuda-graphs) | `--cuda-graph` with CP | planned |
+| [5](#phase-5--composition-sp-pp-every-grad-sync-impl-checkpoints) | CP with SP, PP, every grad-sync impl, clipping, verification and checkpoints | dropped (PP out of scope; see section) |
+| [6](#phase-6--cuda-graphs) | `--cuda-graph` with CP | ✅ done |
 | [7](#phase-7--flash-block-kernel-and-long-sequence-benchmarks) | A flash-attention block kernel, and throughput / memory at long sequence lengths | planned |
 | [8](#phase-8--documentation) | `Megatron-CP-Implementation.md`, this README's final form | planned |
 
@@ -424,7 +424,7 @@ torchrun --standalone --nproc-per-node 4 -m train.train \
 `--cp-comm-type` defaults to `p2p`, Megatron's default, which arrives in
 [phase 3](#phase-3--ring-attention-p2p); this phase is about `all_gather`.
 `--dropout` defaults to 0.1, which CP refuses. `train.py` checks the CP flags before `setup()` and the dataset
-load, and also refuses MoE and `--cuda-graph` with CP until phases 4 and 6.
+load. Until phases 4 and 6 it also refused MoE and `--cuda-graph` with CP.
 
 **The batch.** [`model/context_parallel.py`](model/context_parallel.py)'s
 `get_batch_on_this_cp_rank` keeps chunks `r` and `2cp − 1 − r` of
@@ -869,30 +869,109 @@ is `cp`, times the GradScaler scale under fp16. On the pipeline path it is
 
 ## Phase 5 — Composition: SP, PP, every grad-sync impl, checkpoints
 
-*Planned.* CP with sequence parallelism (attention all-gathers over TP to
-`S/cp` tokens, then CP attention over those), with pipeline parallelism
-(inter-stage tensors become `(B, S/cp[/tp], D)`), and with every
-`--grad-sync-impl`, `--clip-from-buckets`, the final consistency check and
-checkpoint writing (one writer per distinct shard; CP ranks hold identical
-weights, so the file naming does not change). Each combination gets a short
-run compared against its CP = 1 counterpart.
+*Dropped.* This phase was planned as a sweep of CP against every other
+feature, and it is not being done. Pipeline parallelism in particular is
+out of scope for this chapter from here on. Most of the combinations were
+already covered along the way:
+
+* **Sequence parallelism.** It is in the checker layouts of phases 2–4 and
+  in their training runs.
+* **Every `--grad-sync-impl`.** All six pass the phase 3 checker at
+  CP 2 × TP 2 + SP. The phase 4 checker also runs the fused sync with
+  EP 4.
+* **The final consistency check.** It runs over DP × CP and finds every
+  replica identical in every training run above.
+* **Pipeline parallelism.** It works for the runs shown: CP splits the
+  inter-stage tensors to `(B, S/cp[/tp], D)`. It is not tested further, and
+  later phases do not consider it.
+
+Not checked under CP: `--clip-from-buckets`, and saving and loading
+checkpoints. CP ranks hold identical weights, so neither is expected to
+change, but neither has been run.
 
 ---
 
 ## Phase 6 — CUDA graphs
 
-*Planned.* What `--cuda-graph` needs from CP:
+`--cuda-graph` now works with CP. It captures forward, loss and backward
+once, after the eager warmup steps, and replays them every step (see
+[`train/cuda_graph.py`](train/cuda_graph.py)). The CP code met the graph's
+rules as it was, so the graph wrapper did not change:
 
-* the zigzag split happens outside the graph, before the copy into the static
-  input buffers;
-* RoPE and zigzag indices are static buffers, never rebuilt;
-* NCCL creates its point-to-point connections lazily, on first use, which is
-  illegal inside a capture — the eager warmup steps must exercise the ring;
-* the ring's communication must fork from and join back to the capture
-  stream;
-* the aux-loss scale, `cp` factor included, is updated in place.
+* **Static inputs.** The zigzag split runs in the trainer, before the batch
+  is copied into the graph's static input buffers. The graph only ever sees
+  `(B, S/cp)` tokens.
+* **No rebuilt tables.** The RoPE rows at the zigzag positions, the
+  `all_gather` mask and the ring's local causal mask are cached when first
+  built, which happens in the warmup steps. The capture reads the cached
+  tensors.
+* **NCCL connections.** NCCL sets up its point-to-point connections on first
+  use, which is illegal mid-capture. The warmup steps make every ring hop,
+  in forward and backward, before the capture.
+* **Streams.** The ring's sends and receives run on NCCL's stream, and
+  `wait()` only makes the capturing stream wait for them. The capture records
+  that as a dependency between graph nodes, so the replay keeps the
+  overlap.
+* **The aux-loss scale.** `cp` included, it is one tensor that the trainer
+  updates in place. Graphs need bf16, so it never changes anyway.
 
-**Checking it.** Graph vs eager losses with `all_gather` and `p2p`.
+What did change is outside CP:
+
+* **The flag check** (`train/train.py`) no longer refuses CP. MoE with the
+  allgather dispatcher needs `--moe-compile-routing` to be captured, which
+  CP refuses ([phase 4](#phase-4--moe-under-context-parallelism)). So under
+  CP, the `--cuda-graph` check points to the alltoall dispatcher with
+  drop-and-pad instead.
+* **A chapter 7 bug** (`model/mlp.py`). The dense MLP always entered the
+  tensor-parallel RNG fork around its dropout. That fork swaps CUDA
+  generator states, which a capture forbids, even when `p = 0` and nothing
+  is drawn. So dense TP with `--cuda-graph` failed at capture. Chapter 7 had
+  only captured MoE models, whose experts replace that MLP. The MLP now
+  skips the fork at `p = 0`, as attention already did. Each failing rank
+  then hung in `destroy_process_group`, which hid the traceback. That is
+  why it showed up as a hang rather than an error.
+
+### Checking it
+
+Training runs, eager vs `--cuda-graph`, with the phase 2 settings (150
+steps, bf16) and `--grad-sync-impl bucketed`. The overlapped impls fire
+from backward hooks and cannot be captured. Loss at step 150, and
+throughput after the capture:
+
+| Layout | Eager | Graph | Eager tok/s | Graph tok/s |
+| --- | --- | --- | --- | --- |
+| CP 2, `p2p` | 7.0767 | 7.0767 | 119k | 291k |
+| CP 4, `p2p` | 7.0767 | 7.0767 | 88k | 292k |
+| CP 2, `all_gather` | 7.0768 | 7.0768 | 157k | 313k |
+| CP 2 × DP 2 | 7.0018 | 7.0018 | 235k | 571k |
+| CP 2 × TP 2 + SP | 7.1000 | 7.1000 | 94k | 284k |
+| TP 2 + SP (no CP; the MLP fix) | 7.0318 | 7.0318 | 254k | 489k |
+| MoE, CP 2 × EP 2, alltoall drop-and-pad, grouped GEMM | 7.1149 | 7.1149 | 77k | 209k |
+
+The graph replays the same kernels, so the loss matches eager at every
+logged step, to all four printed digits. The final consistency check finds
+every replica identical. This model is tiny (d = 256 at S = 256), so its
+eager steps are bound by kernel-launch overhead. The CP ring adds `cp`
+blocks per attention layer, each several small kernels, so the graph's gain
+grows with CP: 2.4× at CP 2, 3.3× at CP 4.
+
+**Overlap in the replay.** Nsight trace of two steps after the capture
+(CP 4, `p2p`, S = 4096, `CUDA_DEVICE_MAX_CONNECTIONS=8`, graph nodes traced
+individually). This is the fraction of the ring's send/receive kernel time
+that runs alongside compute:
+
+| | Eager | Graph |
+| --- | --- | --- |
+| Ring overlap, per device | 42–52% | 83–85% |
+
+The graph overlaps more, not less. Eager launches the small block kernels
+one at a time from Python, so a send often finds nothing to run beside
+it. The replay has every kernel queued up front.
+
+The graph runs print an autograd warning that the `AccumulateGrad` stream
+does not match. It comes from the warmup steps running on a side stream,
+as the PyTorch capture recipe prescribes. The matching losses show it is
+harmless here.
 
 ---
 
