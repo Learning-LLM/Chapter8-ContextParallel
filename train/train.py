@@ -26,6 +26,7 @@ os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "1")
 import torch
 
 from model.config import (
+    ATTENTION_BACKENDS,
     CP_COMM_TYPES,
     MOE_TOKEN_DISPATCHER_TYPES,
     MOE_TOKEN_DROP_POLICIES,
@@ -107,6 +108,15 @@ def parse_args() -> argparse.Namespace:
         "'all_gather': gather them all, then attend (reference). 'p2p': pass "
         "them around a ring, overlapping each transfer with a block of "
         "attention (ring attention; O(S/cp) K/V memory per rank).",
+    )
+    parser.add_argument(
+        "--attention-backend",
+        choices=ATTENTION_BACKENDS,
+        default="math",
+        help="'math': matmul, softmax, matmul in plain PyTorch ops (materializes "
+        "the S x S scores). 'sdpa': PyTorch's fused kernels (flash attention in "
+        "bf16, memory-efficient attention in fp32), also for every block of the "
+        "CP ring.",
     )
 
     # --- Mixture of experts ------------------------------------------------- #
@@ -533,6 +543,7 @@ def main() -> None:
             expert_model_parallel_size=args.expert_model_parallel_size,
             context_parallel_size=args.context_parallel_size,
             cp_comm_type=args.cp_comm_type,
+            attention_backend=args.attention_backend,
             num_moe_experts=args.num_moe_experts,
             moe_token_dispatcher_type=args.moe_token_dispatcher_type,
             moe_expert_fc2_bias=args.moe_expert_fc2_bias,

@@ -27,6 +27,7 @@ class MultiHeadAttention(nn.Module):
         sequence_parallel: bool | None = None,
         context_parallel_size: int = 1,
         cp_comm_type: str = "p2p",
+        attention_backend: str = "math",
     ) -> None:
         super().__init__()
         tp = mpu.get_tensor_model_parallel_world_size()
@@ -42,6 +43,7 @@ class MultiHeadAttention(nn.Module):
             )
         self.context_parallel_size = context_parallel_size
         self.cp_comm_type = cp_comm_type
+        self.attention_backend = attention_backend
 
         self.d_model = d_model
         self.num_heads = num_heads
@@ -122,14 +124,22 @@ class MultiHeadAttention(nn.Module):
         ``all_gather`` fetches every rank's keys and values first, and
         ``attn_mask`` is then ``(S / cp, S)``: this rank's queries against all
         keys, causal by their real positions (built by the Transformer).
+
+        With the ``sdpa`` backend, ``attn_mask = None`` outside the ring means
+        plain causal attention, which the fused kernels apply without a mask
+        tensor.
         """
+        scale = 1.0 / math.sqrt(self.d_head)
         if self.context_parallel_size > 1 and self.cp_comm_type == "p2p":
             with nvtx_range("cp-ring-attention"):
-                return ring_attention(q, k, v, 1.0 / math.sqrt(self.d_head))
+                return ring_attention(q, k, v, scale, fused=self.attention_backend == "sdpa")
 
         if self.context_parallel_size > 1:
             with nvtx_range("cp-all-gather-kv"):
                 k, v = gather_kv_from_context_parallel_region(k, v)
+
+        if self.attention_backend == "sdpa":
+            return self._sdpa(q, k, v, attn_mask, scale)
 
         with nvtx_range("qk-scores"):
             scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.d_head)
@@ -149,3 +159,13 @@ class MultiHeadAttention(nn.Module):
 
         with nvtx_range("attn-v"):
             return torch.matmul(attn, v)
+
+    def _sdpa(self, q, k, v, attn_mask, scale) -> torch.Tensor:
+        dropout_p = self.attn_dropout.p if self.training else 0.0
+        with nvtx_range("sdpa"):
+            kwargs = dict(attn_mask=attn_mask, is_causal=attn_mask is None, scale=scale)
+            if dropout_p == 0.0:
+                return F.scaled_dot_product_attention(q, k, v, **kwargs)
+            # Same tensor-parallel RNG fork as the math path's attention dropout.
+            with tensor_model_parallel_rng():
+                return F.scaled_dot_product_attention(q, k, v, dropout_p=dropout_p, **kwargs)

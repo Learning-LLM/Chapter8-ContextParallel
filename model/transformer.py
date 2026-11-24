@@ -139,6 +139,9 @@ class Transformer(nn.Module):
                 if self.config.cp_comm_type == "all_gather"
                 else None
             )
+            if mask is not None and self.config.attention_backend == "sdpa":
+                mask = mask == 0  # SDPA's boolean form: True where a query may attend
+
             self._cp_tables[key] = (cos[positions], sin[positions], mask)
         return self._cp_tables[key]
 
@@ -184,6 +187,14 @@ class Transformer(nn.Module):
                 cos, sin, attn_mask = self._context_parallel_tables(
                     seq_len * self.context_parallel_size, device
                 )
+            elif self.config.attention_backend == "sdpa":
+                cos, sin = self.rotary(seq_len)
+                # None: the fused kernels apply the causal mask themselves.
+                attn_mask = None
+                if attention_mask is not None:
+                    causal = torch.ones(seq_len, seq_len, dtype=torch.bool, device=device).tril()
+                    attn_mask = causal & attention_mask.bool()[:, None, None, :]
+                    attention_mask = None
             else:
                 cos, sin = self.rotary(seq_len)
                 attn_mask = self._causal_mask(seq_len, device)

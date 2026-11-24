@@ -23,6 +23,7 @@ class TransformerBlock(nn.Module):
             dropout=config.dropout,
             context_parallel_size=config.context_parallel_size,
             cp_comm_type=config.cp_comm_type,
+            attention_backend=config.attention_backend,
         )
         self.norm2 = SequenceParallelLayerNorm(config.d_model)
         # The MoE layer is a drop-in replacement for the dense MLP: same input

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 
 from . import parallel_state as mpu
 
@@ -195,6 +196,72 @@ def _attention_block(q, k, v, scale, mask=None):
     return _matmul_fp32(probs.to(v.dtype), v), lse
 
 
+def _fused_kernel(dtype: torch.dtype) -> str:
+    """The SDPA kernel a ring block uses: the one SDPA itself would pick at CP = 1.
+
+    In bf16 / fp16 that is cuDNN's attention when enabled (on an H100 about
+    1.5x faster than flash attention 2), else flash. In fp32 it is the
+    memory-efficient kernel, the only one with an fp32 path.
+    """
+    if dtype not in (torch.bfloat16, torch.float16):
+        return "efficient"
+    return "cudnn" if torch.backends.cuda.cudnn_sdp_enabled() else "flash"
+
+
+def _attention_block_fused(q, k, v, scale, causal=False):
+    """:func:`_attention_block` with PyTorch's fused SDPA kernels: ``(output, lse)`` in fp32.
+
+    Each kernel (see :func:`_fused_kernel`) returns the log-sum-exp the merge
+    needs; the output comes back in the input dtype, normalized within the
+    block. With ``causal`` the mask is top-left aligned, which only the
+    square diagonal block uses.
+    """
+    kernel = _fused_kernel(q.dtype)
+    if kernel == "cudnn":
+        out, lse, *_ = torch.ops.aten._scaled_dot_product_cudnn_attention(
+            q, k, v, None, True, 0.0, causal, False, scale=scale
+        )
+        lse = lse.squeeze(-1)  # (B, H, S, 1)
+    elif kernel == "flash":
+        out, lse, *_ = torch.ops.aten._scaled_dot_product_flash_attention(
+            q, k, v, 0.0, causal, False, scale=scale
+        )
+    else:
+        out, lse, *_ = torch.ops.aten._scaled_dot_product_efficient_attention(
+            q, k, v, None, True, 0.0, causal, scale=scale
+        )
+        lse = lse[..., : q.size(2)]  # padded to a multiple of 32
+    return out.float(), lse
+
+
+def _attention_block_grad_fused(q, k, v, grad_out, out, lse, scale, causal=False):
+    """:func:`_attention_block_grad` with the fused backward kernels.
+
+    They take the output and log-sum-exp to recompute the probabilities and
+    ``delta = rowsum(dO * O)`` from. Given the ring's *final* ``out`` and
+    ``lse``, rather than this block's, they return this block's share of the
+    gradient, exactly as the math version does. ``out`` has to be in the
+    input dtype here, so ``delta`` comes from the rounded output.
+    """
+    kernel = _fused_kernel(q.dtype)
+    if kernel == "cudnn":
+        return torch.ops.aten._scaled_dot_product_cudnn_attention_backward(
+            grad_out, q, k, v, out, lse.unsqueeze(-1).contiguous(),
+            None, None, None, None, None, q.size(2), k.size(2), 0.0, causal, scale=scale,
+        )
+    if kernel == "flash":
+        return torch.ops.aten._scaled_dot_product_flash_attention_backward(
+            grad_out, q, k, v, out, lse.contiguous(),
+            None, None, q.size(2), k.size(2), 0.0, causal, None, None, scale=scale,
+        )
+    lse = F.pad(lse, (0, -lse.size(-1) % 32))  # back to the forward's padded shape
+    grad_q, grad_k, grad_v, _ = torch.ops.aten._scaled_dot_product_efficient_attention_backward(
+        grad_out, q, k, v, None, out, lse,
+        None, None, 0.0, [True, True, True, False], causal, scale=scale,
+    )
+    return grad_q, grad_k, grad_v
+
+
 def _merge_into(out, lse, block_out, block_lse) -> None:
     """Online-softmax merge of one block's result into the running ``(out, lse)``, in place."""
     new_lse = torch.logaddexp(lse, block_lse)
@@ -257,11 +324,17 @@ class _RingAttention(torch.autograd.Function):
     """Causal attention over the CP ring; ``q, k, v`` are this rank's zigzag tokens."""
 
     @staticmethod
-    def forward(ctx, q, k, v, scale):
+    def forward(ctx, q, k, v, scale, fused):
         cp_size = mpu.get_context_parallel_world_size()
         cp_rank = mpu.get_context_parallel_rank()
         ring = _Ring()
         half = q.size(2) // 2
+
+        def block(q_, k_, v_, diagonal=False):
+            if fused:
+                return _attention_block_fused(q_, k_, v_, scale, causal=diagonal)
+            mask = _local_causal_mask(q_.size(2), q_.device) if diagonal else None
+            return _attention_block(q_, k_, v_, scale, mask)
 
         # One buffer for K and V, so each hop is one send and one receive.
         kv = torch.stack((k, v)).contiguous()
@@ -272,35 +345,51 @@ class _RingAttention(torch.autograd.Function):
 
             kind = _block_kind(step, cp_rank, cp_size)
             if kind == _DIAGONAL:
-                out, lse = _attention_block(
-                    q, kv[0], kv[1], scale, _local_causal_mask(q.size(2), q.device)
-                )
+                out, lse = block(q, kv[0], kv[1], diagonal=True)
             elif kind == _EARLY_KEYS:
-                block = _attention_block(q, kv[0, :, :, :half], kv[1, :, :, :half], scale)
-                _merge_into(out, lse, *block)
+                _merge_into(out, lse, *block(q, kv[0, :, :, :half], kv[1, :, :, :half]))
             else:
-                block = _attention_block(q[:, :, half:], kv[0], kv[1], scale)
-                _merge_into(out[:, :, half:], lse[:, :, half:], *block)
+                _merge_into(out[:, :, half:], lse[:, :, half:], *block(q[:, :, half:], kv[0], kv[1]))
 
             ring.wait(requests)
             kv, recv = recv, kv
 
+        result = out.to(q.dtype)
         # The backward's delta = rowsum(dO * O) is subtracted from dP, which
-        # nearly cancels it, so O's rounding error is amplified: keep it fp32.
-        ctx.save_for_backward(q, k, v, out, lse)
+        # nearly cancels it, so O's rounding error is amplified: the math
+        # backward keeps O in fp32. The fused kernels only take O in the input
+        # dtype.
+        ctx.save_for_backward(q, k, v, result if fused else out, lse)
         ctx.scale = scale
-        return out.to(q.dtype)
+        ctx.fused = fused
+        return result
 
     @staticmethod
     def backward(ctx, grad_out):
         q, k, v, out, lse = ctx.saved_tensors
         scale = ctx.scale
+        fused = ctx.fused
         cp_size = mpu.get_context_parallel_world_size()
         cp_rank = mpu.get_context_parallel_rank()
         ring = _Ring()
         half = q.size(2) // 2
         grad_out = grad_out.contiguous()
-        delta = (grad_out.float() * out).sum(-1)
+        delta = None if fused else (grad_out.float() * out).sum(-1)
+
+        def block_grad(rows, k_, v_, diagonal=False):
+            """``(dq, dk, dv)`` of this rank's queries ``rows`` against ``k_, v_``."""
+            if fused:
+                return _attention_block_grad_fused(
+                    q[:, :, rows], k_, v_, grad_out[:, :, rows], out[:, :, rows],
+                    lse[:, :, rows], scale, causal=diagonal,
+                )
+            mask = _local_causal_mask(q.size(2), q.device) if diagonal else None
+            return _attention_block_grad(
+                q[:, :, rows], k_, v_, grad_out[:, :, rows], lse[:, :, rows],
+                delta[:, :, rows], scale, mask,
+            )
+
+        every, late = slice(None), slice(half, None)
 
         grad_q = torch.zeros_like(q, dtype=torch.float32)
         kv = torch.stack((k, v)).contiguous()
@@ -315,25 +404,17 @@ class _RingAttention(torch.autograd.Function):
             grad_kv = torch.zeros_like(kv, dtype=torch.float32)
             kind = _block_kind(step, cp_rank, cp_size)
             if kind == _DIAGONAL:
-                dq, dk, dv = _attention_block_grad(
-                    q, kv[0], kv[1], grad_out, lse, delta, scale,
-                    _local_causal_mask(q.size(2), q.device),
-                )
+                dq, dk, dv = block_grad(every, kv[0], kv[1], diagonal=True)
                 grad_q += dq
                 grad_kv[0] += dk
                 grad_kv[1] += dv
             elif kind == _EARLY_KEYS:
-                dq, dk, dv = _attention_block_grad(
-                    q, kv[0, :, :, :half], kv[1, :, :, :half], grad_out, lse, delta, scale
-                )
+                dq, dk, dv = block_grad(every, kv[0, :, :, :half], kv[1, :, :, :half])
                 grad_q += dq
                 grad_kv[0, :, :, :half] += dk
                 grad_kv[1, :, :, :half] += dv
             else:
-                dq, dk, dv = _attention_block_grad(
-                    q[:, :, half:], kv[0], kv[1], grad_out[:, :, half:],
-                    lse[:, :, half:], delta[:, :, half:], scale,
-                )
+                dq, dk, dv = block_grad(late, kv[0], kv[1])
                 grad_q[:, :, half:] += dq
                 grad_kv[0] += dk
                 grad_kv[1] += dv
@@ -355,10 +436,13 @@ class _RingAttention(torch.autograd.Function):
             grad_kv_recv[0].to(k.dtype),
             grad_kv_recv[1].to(v.dtype),
             None,
+            None,
         )
 
 
-def ring_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float) -> torch.Tensor:
+def ring_attention(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float, *, fused: bool = False
+) -> torch.Tensor:
     """``softmax(q kᵀ · scale) v``, causal over the full sequence, via the CP ring.
 
     ``q``, ``k``, ``v`` are ``(B, H, S/cp, D)``: this rank's zigzag tokens, early
@@ -366,10 +450,13 @@ def ring_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: flo
     is passed. Autocast is turned off inside: the matmuls run in the autocast
     dtype (as autocast would have run them), the softmax statistics and the
     accumulators in fp32.
+
+    ``fused`` computes every block with the fused SDPA kernels
+    (:func:`_attention_block_fused`) instead of plain matmuls.
     """
     device_type = q.device.type
     if torch.is_autocast_enabled(device_type):
         dtype = torch.get_autocast_dtype(device_type)
         q, k, v = q.to(dtype), k.to(dtype), v.to(dtype)
     with torch.autocast(device_type, enabled=False):
-        return _RingAttention.apply(q, k, v, scale)
+        return _RingAttention.apply(q, k, v, scale, fused)

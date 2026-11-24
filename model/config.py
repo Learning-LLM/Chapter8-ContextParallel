@@ -22,6 +22,11 @@ MOE_TOKEN_DROP_POLICIES = ("probs", "position")
 # (Megatron's cp_comm_type). "all_gather": gather every rank's K/V first.
 # "p2p": pass K/V blocks around the CP ring, overlapping each hop with compute.
 CP_COMM_TYPES = ("all_gather", "p2p")
+# How the core attention is computed. "math": matmul, softmax, matmul, in
+# plain PyTorch ops. "sdpa": PyTorch's fused kernels (flash attention in
+# bf16 / fp16, the memory-efficient kernel otherwise), including for every
+# block of the CP ring.
+ATTENTION_BACKENDS = ("math", "sdpa")
 
 
 def padded_vocab_size(vocab_size: int, tensor_model_parallel_size: int) -> int:
@@ -55,6 +60,7 @@ class TransformerConfig:
     # 2 * cp - 1 - r. Only attention sees the other ranks' tokens.
     context_parallel_size: int = 1
     cp_comm_type: str = "p2p"
+    attention_backend: str = "math"
 
     # --- Mixture of experts ------------------------------------------------- #
     # When ``num_moe_experts`` is None the model is dense (the original MLP).
@@ -176,6 +182,11 @@ class TransformerConfig:
         if self.cp_comm_type not in CP_COMM_TYPES:
             raise ValueError(
                 f"cp_comm_type ({self.cp_comm_type!r}) must be one of {CP_COMM_TYPES}"
+            )
+        if self.attention_backend not in ATTENTION_BACKENDS:
+            raise ValueError(
+                f"attention_backend ({self.attention_backend!r}) must be one of "
+                f"{ATTENTION_BACKENDS}"
             )
         if cp == 1:
             return

@@ -73,7 +73,7 @@ expects. The work is split into phases that each end in something testable.
 | [4](#phase-4--moe-under-context-parallelism) | MoE under CP: router statistics over TP × CP, aux-loss scale, EP across CP ranks | ✅ done |
 | [5](#phase-5--composition-sp-pp-every-grad-sync-impl-checkpoints) | CP with SP, PP, every grad-sync impl, clipping, verification and checkpoints | dropped (PP out of scope; see section) |
 | [6](#phase-6--cuda-graphs) | `--cuda-graph` with CP | ✅ done |
-| [7](#phase-7--flash-block-kernel-and-long-sequence-benchmarks) | A flash-attention block kernel, and throughput / memory at long sequence lengths | planned |
+| [7](#phase-7--flash-block-kernel-and-long-sequence-benchmarks) | A flash-attention block kernel, and throughput / memory at long sequence lengths | ✅ done |
 | [8](#phase-8--documentation) | `Megatron-CP-Implementation.md`, this README's final form | planned |
 
 ---
@@ -153,8 +153,8 @@ checkpoints need nothing new.
   `p2p` is Megatron's default and the one that scales.
 * **Block kernel: plain PyTorch math first, flash later.** The ring needs each
   block's log-sum-exp. Computing it with ordinary matmuls works in any dtype
-  and is easy to check; a flash kernel through the aten SDPA ops comes in
-  phase 7 as an optimization.
+  and is easy to check; fused kernels through the aten SDPA ops came in
+  phase 7 as an optimization (`--attention-backend sdpa`).
 * **CP > 1 requires `--dropout 0`.** The ring computes attention a block at a
   time, so attention dropout would have to be replayed block by block in
   backward. Rather than split `--dropout` into attention and hidden dropout,
@@ -384,6 +384,7 @@ becomes `dp · CP + cp == edp · EP + ep`.
 | --- | --- | --- |
 | `context_parallel_size` | `1` | Ranks each sequence is split across |
 | `cp_comm_type` | `"p2p"` | How attention reaches the other ranks' K/V: `"all_gather"` or `"p2p"` (Megatron's names; listed in `CP_COMM_TYPES`) |
+| `attention_backend` | `"math"` | `"math"` or `"sdpa"` (fused kernels; added in [phase 7](#phase-7--flash-block-kernel-and-long-sequence-benchmarks)) |
 
 With `context_parallel_size > 1`, `__post_init__` refuses:
 
@@ -977,11 +978,133 @@ harmless here.
 
 ## Phase 7 — Flash block kernel and long-sequence benchmarks
 
-*Planned.* Replace the plain-math block computation with the aten flash /
-efficient-attention ops (which return the log-sum-exp the ring needs), and the
-CP = 1 path with SDPA so the baseline is fair. Then throughput and peak memory
-across sequence lengths, CP sizes and both comm types, with Nsight traces of
-the ring's overlap.
+`--attention-backend sdpa` computes attention with PyTorch's fused kernels,
+everywhere attention runs. `math`, the matmul–softmax–matmul of the earlier
+phases, stays the default, so the earlier results are unchanged.
+
+| Path | `math` | `sdpa` |
+| --- | --- | --- |
+| CP = 1 | scores with an additive causal mask | `scaled_dot_product_attention(is_causal=True)`, no mask tensor |
+| `all_gather` | scores with the `(S/cp, S)` mask | SDPA with the mask in boolean form |
+| `p2p`, each ring block | `_attention_block` (plain matmuls) | the fused kernel's own ops, below |
+
+### Fused ring blocks
+
+The ring needs two things from a block kernel. The forward must return
+the block's **log-sum-exp**, so that blocks can be merged. The backward
+must accept the log-sum-exp and output of the **finished** attention, not
+of the block. With those, the probabilities it recomputes are this block's
+share of the full softmax, and the gradients it returns are this block's
+share of the full gradient ([phase 3](#backward)). SDPA's public function
+offers neither, but the aten ops underneath it do:
+
+| Input dtype | Kernel | Forward op | Backward op |
+| --- | --- | --- | --- |
+| bf16 / fp16, cuDNN SDPA enabled | cuDNN | `_scaled_dot_product_cudnn_attention` | `..._cudnn_attention_backward` |
+| bf16 / fp16, cuDNN SDPA disabled | flash attention 2 | `_scaled_dot_product_flash_attention` | `..._flash_attention_backward` |
+| fp32 | memory-efficient | `_scaled_dot_product_efficient_attention` | `..._efficient_attention_backward` |
+
+`_fused_kernel` in `model/context_parallel.py` picks the kernel that SDPA
+itself picks at CP = 1, so the comparison is fair. A few details of the
+ops:
+
+* **Log-sum-exp layouts.** cuDNN returns its log-sum-exp as `(B, H, S, 1)`.
+  The efficient kernel pads it to a multiple of 32 along `S`, and its
+  backward wants the padded shape back.
+* **Bookkeeping arguments.** The backward ops take sequence offsets and
+  dropout RNG state. Without variable-length batches or dropout, `None`
+  works for all of them, so no forward has to be rerun to produce them.
+* **Causal masking.** It is top-left aligned on the square diagonal block,
+  the only block that uses it.
+* **Precision.** Each block's output and gradients come back in bf16, and
+  the merge and the accumulators stay fp32 as before. The backward ops
+  compute `delta = rowsum(dO · O)` from the output they are given, which
+  must be in the input dtype. So the fused path loses the fp32 `O` that the
+  math path keeps ([phase 3](#precision)).
+
+**Why cuDNN rather than flash.** The plan named flash, but on an H100
+cuDNN's attention is about 1.5× faster at every block shape (forward and
+backward, 16 heads of 64, bf16):
+
+| Shape | flash | cuDNN |
+| --- | --- | --- |
+| full causal, S = 128k (the CP = 1 call) | 422 ms | 284 ms |
+| CP 2 diagonal, 64k causal | 106 ms | 71 ms |
+| CP 2 half block, 32k × 64k | 103 ms | 68 ms |
+
+SDPA already dispatches CP = 1 to cuDNN. A first version used flash in the
+ring, so it was racing a 1.5× faster kernel and scaled poorly: CP 2 was
+only 1.36× faster than CP 1 at 128k. Replacing the ring's hops with local
+copies left the time unchanged, so communication was not the cause. The
+block timings above, summed, accounted for the whole step.
+
+### Checking it
+
+`tools/check_context_parallel.py --attention-backend sdpa` runs both
+models on the fused kernels. Its fp32 pass therefore checks the efficient
+kernel, and its bf16 pass checks cuDNN. Every layout passed:
+
+* CP 4;
+* CP 2 at S = 512;
+* CP 4 `all_gather`;
+* CP 2 × TP 2 + SP;
+* MoE CP 2 × DP 2 × EP 4;
+* CP 4 with cuDNN attention disabled, which checks the flash fallback.
+
+fp32 errors are about 1e-6, and bf16 errors are 1.1–1.7× the reference's.
+Dropping the causal mask from the diagonal block's backward gives a
+gradient error of 12.6.
+
+Training with the phase 2 settings, loss at step 150. The `math` CP 2 run
+reached 7.0767:
+
+| Run | Loss |
+| --- | --- |
+| `sdpa` CP 2, `p2p` | 7.0767 |
+| `sdpa` CP 4, `p2p` | 7.0766 |
+| `sdpa` CP 4, `all_gather` | 7.0765 |
+| `sdpa` CP 4, `p2p`, `--cuda-graph` | 7.0768 |
+
+### Long sequences
+
+These are whole training steps: forward, loss and backward in bf16. The
+model has 4 layers, d = 1024, 16 heads of 64, and vocabulary 4096. Each
+step is one sequence, split over the CP ranks (one H100 each, NVLink).
+The table shows step time in ms, with peak memory per GPU in GiB:
+
+| S | `math` CP 1 | `sdpa` CP 1 | `sdpa` `p2p` CP 2 | `sdpa` `p2p` CP 4 | `sdpa` `all_gather` CP 4 | `math` `p2p` CP 4 | `math` `all_gather` CP 4 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 8k | 147 (35.5) | 17.5 (2.1) | 12.6 (1.2) | 14.3 (0.8) | 12.5 (1.0) | 47 (2.0) | 41 (9.3) |
+| 16k | OOM | 40 (3.8) | 27 (2.1) | 19 (1.2) | 31 (1.9) | 165 (6.1) | 145 (35.4) |
+| 32k | OOM | 114 (7.3) | 65 (3.8) | 42 (2.1) | 95 (4.7) | 622 (21.9) | OOM |
+| 64k | OOM | 363 (14.2) | 200 (7.3) | 110 (3.8) | 333 (13.6) | OOM | OOM |
+| 128k | OOM | 1289 (28.2) | 678 (14.3) | 356 (7.3) | 1280 (44.8) | OOM | OOM |
+
+What the table shows:
+
+* **The fused kernels come first.** At 8k they are 8.4× faster than
+  `math` and use a seventeenth of the memory. `math` materializes every
+  `S × S` score matrix, so it runs out of memory at 16k on one GPU. Even
+  with CP 4 it only reaches 32k.
+* **`p2p` scales almost linearly at long sequences.** Against CP 1 at 128k
+  it is 1.90× faster on 2 GPUs and 3.62× on 4. Its memory halves with each
+  doubling of CP, because every rank holds `S/cp` tokens and one K/V block
+  in flight.
+* **At short sequences, CP is not worth it.** At 8k, CP 4 is no faster than
+  CP 2. Each block is too small to fill the GPU, and the fixed per-step
+  costs remain.
+* **`all_gather` with SDPA hardly gains.** Its mask is arbitrary as far as
+  the kernels can tell, so SDPA uses the masked memory-efficient kernel.
+  That kernel computes the masked-out half of the scores as well. The mask
+  itself is an `(S/cp) × S` tensor, and the gathered K/V is the full
+  sequence's. At 128k it is no faster than one GPU and uses more memory
+  (44.8 GiB). `all_gather` remains the reference, and `p2p` is the path to
+  use.
+
+The ring's communication stays hidden. With the hops replaced by local
+copies, CP 4 at 128k takes 487 ms against 494 ms with them, measured on
+the earlier flash blocks. The [phase 6](#phase-6--cuda-graphs) Nsight
+traces show the same overlap inside a CUDA graph.
 
 ---
 
